@@ -26,8 +26,8 @@ info['CFBundleDisplayName'] = '书房'
 info['CFBundleName'] = 'ReadingHub'
 info['HubQiyeVersion'] = info['CFBundleShortVersionString']
 info['HubQiyeCommit'] = subprocess.check_output(['git', '-C', str(qiye), 'rev-parse', 'HEAD'], text=True).strip()
-info['CFBundleShortVersionString'] = '0.1.33'
-info['CFBundleVersion'] = '34'
+info['CFBundleShortVersionString'] = '0.1.34'
+info['CFBundleVersion'] = '35'
 info['CFBundleDocumentTypes'] += yokai['CFBundleDocumentTypes']
 info['UIBackgroundModes'] = ['audio','fetch','processing']
 info['BGTaskSchedulerPermittedIdentifiers'] = info.get('BGTaskSchedulerPermittedIdentifiers', []) + ['$(PRODUCT_BUNDLE_IDENTIFIER).yokai.refresh','$(PRODUCT_BUNDLE_IDENTIFIER).yokai.download.*']
