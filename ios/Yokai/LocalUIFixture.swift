@@ -497,8 +497,117 @@ enum LocalUIFixture {
             for book in library.books where library.cachedDetails(for: book) != nil {
                 guard restored.cachedDetails(for: book)?.chapters == library.cachedDetails(for: book)?.chapters else { throw SourceError.message("Native restore lost the chapter list/order") }
             }
-            try JSONSerialization.data(withJSONObject: ["passed": true, "checks": ["CBZ extraction/dimensions after deleting original image files", "spread splitting", "split completion and completed chapter rereading", "native shelf/settings export", "native backup restore with chapter order"]]).write(to: output, options: .atomic)
+            try await checkLibraryEdits(extensions: extensions, source: source)
+            try JSONSerialization.data(withJSONObject: ["passed": true, "checks": ["CBZ extraction/dimensions after deleting original image files", "spread splitting", "split completion and completed chapter rereading", "native shelf/settings export", "native backup restore with chapter order", "protected recovery and reopen", "renamed download protection", "batch progress and bookmark merge"]]).write(to: output, options: .atomic)
         } catch { try? JSONSerialization.data(withJSONObject: ["passed": false, "error": error.localizedDescription]).write(to: output, options: .atomic) }
+    }
+    @MainActor private static func checkLibraryEdits(extensions: ExtensionStore, source: MangaSource) async throws {
+        let defaults = YokaiStorage.defaults
+        let lists = ["library.updateCategories", "library.updateExcludedCategories",
+                     "downloads.newCategories", "downloads.newExcludedCategories", "downloads.removeExcludedCategories"]
+        let keys = lists + ["library.defaultCategory", DuplicateChapterProgress.existingKey]
+        let before = keys.map { defaults.object(forKey: $0) }
+        let base = root.appendingPathComponent(UUID().uuidString)
+        let manager = FileManager.default
+        defer {
+            for (key, value) in zip(keys, before) { defaults.set(value, forKey: key) }
+            try? manager.removeItem(at: base)
+        }
+        defaults.set(false, forKey: DuplicateChapterProgress.existingKey)
+        let library = ComicLibrary(root: base)
+        library.addCategory("old")
+        let book = library.addOnline(SourceManga(url: "/checks", title: "检查"), source: source)
+        library.setCategories(["old"], bookIDs: [book.id])
+        for key in lists { defaults.set(["old", "other"], forKey: key) }
+        defaults.set("old", forKey: "library.defaultCategory")
+        library.renameCategory("old", to: "new")
+        let chapter = SourceChapter(url: "a", name: "A", number: 1, uploaded: 0)
+        let folder = library.chapterDirectory(bookID: book.id, chapterURL: chapter.url)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let queue = DownloadStore(directory: base)
+        queue.connect(library: library, extensions: extensions)
+        queue.deleteIfAllowed(bookID: book.id, chapterURL: chapter.url)
+        guard manager.fileExists(atPath: folder.path),
+              defaults.string(forKey: "library.defaultCategory") == "new",
+              lists.allSatisfy({ defaults.stringArray(forKey: $0) == ["new", "other"] }) else {
+            throw SourceError.message("分类改名后丢失下载保护或筛选")
+        }
+        let remote = ComicLibrary(root: base.appendingPathComponent("remote"))
+        remote.acceptSync(library.snapshot(), captured: remote.snapshot())
+        _ = library.openChapter(chapter, pages: 20, bookID: book.id)
+        library.setPage(19, for: book.id, finished: true)
+        let next = SourceChapter(url: "b", name: "B", number: 2, uploaded: 0)
+        _ = library.openChapter(next, pages: 10, bookID: book.id)
+        remote.bookmarkChapter(chapter, bookID: book.id)
+        let captured = library.snapshot()
+        let merged = ShelfMerge.merge(local: captured, remote: remote.snapshot(), baseline: [book.id: book.progressRevision])
+        library.acceptSync(merged.state, captured: captured)
+        guard let row = library.books.first?.chapters?.first(where: { $0.url == "a" }),
+              row.completed, row.lastPage == 19, row.bookmarked == true else { throw SourceError.message("合并进度时丢失书签或阅读位置") }
+        library.markChapters([chapter, next, chapter], bookID: book.id, completed: false)
+        guard let rows = library.books.first?.chapters, rows.map(\.url) == ["b", "a"],
+              rows.allSatisfy({ !$0.completed && $0.lastPage == 0 }),
+              rows.last?.lastRead == row.lastRead, rows.last?.bookmarkModifiedAt == row.bookmarkModifiedAt,
+              rows.last?.bookmarked == true else { throw SourceError.message("批量标记重复章节丢失历史或书签") }
+        library.markChapters([next, chapter], bookID: book.id, completed: true)
+        try await library.flushPendingSaves()
+        try await remote.flushPendingSaves()
+        let saved = ComicLibrary(root: base)
+        guard saved.books.first?.lastPage == 9, saved.books.first?.chapters?.last?.lastPage == 19 else {
+            throw SourceError.message("批量标记未持久化")
+        }
+        var renamed = saved.snapshot()
+        renamed.categories?[0].name = "synced"
+        renamed.books[0].categories = ["synced"]
+        library.acceptSync(renamed, captured: library.snapshot())
+        queue.deleteIfAllowed(bookID: book.id, chapterURL: chapter.url)
+        guard manager.fileExists(atPath: folder.path),
+              defaults.string(forKey: "library.defaultCategory") == "synced",
+              lists.allSatisfy({ defaults.stringArray(forKey: $0) == ["synced", "other"] }) else {
+            throw SourceError.message("同步分类改名后丢失下载保护或筛选")
+        }
+        library.deleteCategory("synced")
+        guard defaults.string(forKey: "library.defaultCategory") != "synced",
+              lists.allSatisfy({ defaults.stringArray(forKey: $0) == ["other"] }) else {
+            throw SourceError.message("删除分类后仍残留分类选择")
+        }
+        try await library.flushPendingSaves()
+        let recovery = base.appendingPathComponent("rebuild")
+        try manager.createDirectory(at: recovery, withIntermediateDirectories: true)
+        let file = recovery.appendingPathComponent("library.json")
+        let future = ShelfState(schema: 99)
+        try JSONEncoder().encode(future).write(to: file)
+        let incompatible = ComicLibrary(root: recovery)
+        guard !incompatible.canRebuildFromBackup else { throw SourceError.message("不应覆盖新版本书架") }
+        do { try await incompatible.flushPendingSaves(); throw SyncError.invalidData }
+        catch is SourceError { }
+        let damaged = Data("{".utf8)
+        try damaged.write(to: file)
+        let broken = ComicLibrary(root: recovery)
+        let backup = base.appendingPathComponent("backup.json")
+        try JSONEncoder().encode(NativeShelfBackup(shelf: saved.snapshot())).write(to: backup)
+        func restore(_ rebuild: Bool) async throws {
+            try await AndroidBackupService.restore(backup, library: broken, extensions: extensions,
+                appPreferences: false, sourcePreferences: false, rebuild: rebuild)
+        }
+        do { try await restore(false); throw SyncError.invalidData }
+        catch is SourceError { }
+        guard broken.canRebuildFromBackup, broken.books.isEmpty, try Data(contentsOf: file) == damaged else {
+            throw SourceError.message("未确认重建就修改了书架")
+        }
+        let changed = Data("changed".utf8)
+        try changed.write(to: file, options: .atomic)
+        do { try await restore(true); throw SyncError.invalidData }
+        catch is SourceError { }
+        guard try Data(contentsOf: file) == changed else { throw SourceError.message("覆盖了外部修改的书架") }
+        try damaged.write(to: file, options: .atomic)
+        try await restore(true)
+        let copies = try manager.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("library-unreadable-") }
+        guard copies.count == 1, try Data(contentsOf: copies[0]) == damaged,
+              ComicLibrary(root: recovery).books == broken.books, broken.books.count == 1 else {
+            throw SourceError.message("重建后的书架或原文件副本不完整")
+        }
     }
     @MainActor private static func prepareReaderAndHistory(library: ComicLibrary) async throws {
         let captured = library.snapshot()

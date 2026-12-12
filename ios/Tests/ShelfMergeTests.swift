@@ -2,6 +2,12 @@ import XCTest
 @testable import SyncCore
 
 final class ShelfMergeTests: XCTestCase {
+    func testInvalidBookmarkPageCountRejectsBackup() {
+        var invalid = book()
+        invalid.bookmarks = [ComicBookmark(page: 0, title: "损坏的书签", pageCount: -1)]
+        XCTAssertThrowsError(try ShelfMerge.validate(ShelfState(books: [invalid])))
+    }
+
     func testClearedHistoryKeepsProgressAndCanRecordNewReadingLater() {
         var old = book(); old.lastPage = 8; old.lastRead = Date(timeIntervalSince1970: 200)
         old.chapters = [ChapterProgress(url: "/chapter", title: "章节", pageCount: 20, lastPage: 8, completed: false, lastRead: old.lastRead)]
@@ -17,6 +23,149 @@ final class ShelfMergeTests: XCTestCase {
     private func book() -> ComicBook {
         ComicBook(id: String(repeating: "a", count: 64), title: "测试漫画", format: .images,
                   pageCount: 20, importedAt: Date(timeIntervalSince1970: 100))
+    }
+
+    private func synced(_ a: ComicBook, _ b: ComicBook) throws -> ComicBook {
+        let left = ShelfState(books: [a]), right = ShelfState(books: [b])
+        let baseline = [b.id: b.progressRevision]
+        let result = ShelfMerge.merge(local: left, remote: right, baseline: baseline)
+        XCTAssertTrue(result.conflicts.isEmpty)
+        try ShelfMerge.validate(result.state)
+        let stored = try JSONDecoder().decode(ShelfState.self, from: JSONEncoder().encode(result.state))
+        for (local, remote) in [(right, left), (left, stored), (stored, left), (right, stored), (stored, right), (stored, stored)] {
+            let repeated = ShelfMerge.merge(local: local, remote: remote, baseline: baseline)
+            XCTAssertTrue(repeated.conflicts.isEmpty)
+            XCTAssertEqual(repeated.state, result.state)
+        }
+        return try XCTUnwrap(stored.books.first)
+    }
+
+    func testBookmarkOnlyChapterKeepsCompletedChapterAndNextReadingPosition() throws {
+        let read = Date(timeIntervalSinceReferenceDate: 200), mark = Date(timeIntervalSinceReferenceDate: 300)
+        var b = book()
+        b.origin = ComicOrigin(sourceID: "source", mangaURL: "/comic")
+        var a = b
+        let first = ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 19, completed: true,
+                                    modifiedAt: read, lastRead: read, historyModifiedAt: read)
+        let next = read.addingTimeInterval(1)
+        let second = ChapterProgress(url: "/2", title: "第二话", pageCount: 20, lastPage: 2, completed: false,
+                                     modifiedAt: next, lastRead: next, historyModifiedAt: next, separateProgressClock: nil)
+        a.chapters = [first, second]
+        a.origin?.chapterURL = second.url
+        a.lastPage = second.lastPage; a.lastRead = next; a.historyModifiedAt = next
+        a.modifiedAt = next; a.progressRevision = "read-on-a"
+        b.modifiedAt = mark
+        var expected = first
+        expected.bookmarked = true; expected.bookmarkModifiedAt = mark
+        let placeholder = ChapterProgress(url: "/1", title: "第一话", pageCount: 1, lastPage: 0, completed: false,
+                                          modifiedAt: .distantPast, bookmarked: true, bookmarkModifiedAt: mark)
+        let oldJSON = """
+        {"url":"/1","title":"第一话","pageCount":1,"lastPage":0,"completed":false,
+         "modifiedAt":301,"bookmarked":true,"bookmarkModifiedAt":300}
+        """
+        let legacy = try JSONDecoder().decode(ChapterProgress.self, from: Data(oldJSON.utf8))
+        XCTAssertNil(legacy.separateProgressClock)
+        for bookmark in [placeholder, legacy] {
+            b.chapters = [bookmark]
+            let merged = try synced(a, b)
+            XCTAssertEqual(merged.chapters, [expected, second])
+            XCTAssertEqual(merged.origin?.chapterURL, second.url)
+            XCTAssertEqual(merged.lastPage, second.lastPage)
+            XCTAssertEqual(merged.progressRevision, a.progressRevision)
+        }
+    }
+
+    func testChangingBookmarkOnOlderChapterCannotUndoProgressOrClearedHistory() throws {
+        let old = Date(timeIntervalSince1970: 100), read = Date(timeIntervalSince1970: 200)
+        let clear = Date(timeIntervalSince1970: 250), mark = Date(timeIntervalSince1970: 300)
+        for bookmarked in [true, false] {
+            var a = book(), b = a
+            a.modifiedAt = clear; a.historyModifiedAt = clear
+            a.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 13, completed: false,
+                                          modifiedAt: read, bookmarked: !bookmarked, bookmarkModifiedAt: old,
+                                          historyModifiedAt: clear)]
+            b.modifiedAt = mark; b.lastRead = old
+            var older = ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 5, completed: false,
+                                        modifiedAt: old, lastRead: old, bookmarked: !bookmarked,
+                                        bookmarkModifiedAt: old, historyModifiedAt: old, separateProgressClock: nil)
+            older.toggleBookmark(at: mark)
+            XCTAssertEqual(older.modifiedAt, old)
+            b.chapters = [older]
+            let merged = try synced(a, b)
+            let chapter = try XCTUnwrap(merged.chapters?.first)
+            XCTAssertEqual(chapter.lastPage, 13)
+            XCTAssertEqual(chapter.modifiedAt, read)
+            XCTAssertEqual(chapter.bookmarked, bookmarked)
+            XCTAssertEqual(chapter.bookmarkModifiedAt, mark)
+            XCTAssertNil(chapter.lastRead)
+            XCTAssertEqual(chapter.historyModifiedAt, clear)
+            XCTAssertNil(merged.lastRead)
+        }
+    }
+
+    func testLaterUnreadAndRewindSurviveAnIndependentBookmarkEdit() throws {
+        let read = Date(timeIntervalSince1970: 100), reset = Date(timeIntervalSince1970: 200)
+        for (count, page) in [(1, 0), (20, 2)] {
+            var a = book(), b = a
+            var row = ChapterProgress(url: "/1", title: "第一话", pageCount: count, lastPage: count - 1,
+                                      completed: true, modifiedAt: read, bookmarked: true, bookmarkModifiedAt: read,
+                                      separateProgressClock: nil)
+            b.chapters = [row]
+            row.completed = false; row.lastPage = page; row.modifiedAt = reset
+            row.toggleBookmark(at: reset)
+            XCTAssertEqual(row.modifiedAt, reset)
+            a.chapters = [row]
+            XCTAssertEqual(try synced(a, b).chapters, a.chapters)
+        }
+    }
+
+    func testImportedAndRapidlyBookmarkedProgressKeepsItsOwnTimestamp() throws {
+        let read = Date(timeIntervalSince1970: 100), update = Date(timeIntervalSince1970: 200)
+        for (count, page, completed) in [(1, 0, false), (20, 19, true), (20, 3, false)] {
+            var a = book(), b = a
+            var row = ChapterProgress(url: "/1", title: "第一话", pageCount: count, lastPage: page, completed: completed,
+                                      modifiedAt: update, bookmarked: true, bookmarkModifiedAt: update)
+            b.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 12,
+                                          completed: !completed, modifiedAt: read)]
+            a.chapters = [row]
+            XCTAssertEqual(try synced(a, b).chapters, a.chapters)
+            row.toggleBookmark(at: update.addingTimeInterval(0.000001))
+            XCTAssertEqual(row.modifiedAt, update)
+            a.chapters = [row]
+            XCTAssertEqual(try synced(a, b).chapters, a.chapters)
+        }
+    }
+
+    func testEqualTimestampsKeepBookmarkRemovalAndHistoryClearInEitherOrder() throws {
+        let time = Date(timeIntervalSince1970: 200)
+        var a = book(), b = a
+        a.lastRead = time; b.historyModifiedAt = time
+        a.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 19, completed: true,
+                                      modifiedAt: time, lastRead: time, bookmarked: false, bookmarkModifiedAt: time)]
+        b.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 0, completed: false,
+                                      modifiedAt: time, bookmarked: true, bookmarkModifiedAt: time, historyModifiedAt: time)]
+        let merged = try synced(a, b)
+        XCTAssertNil(merged.lastRead)
+        let row = try XCTUnwrap(merged.chapters?.first)
+        XCTAssertNil(row.lastRead)
+        XCTAssertEqual(row.bookmarked, false)
+        XCTAssertFalse(row.completed)
+        XCTAssertEqual(row.lastPage, 0)
+    }
+
+    func testLegacyBookmarkWithoutTimestampSurvivesReadingUntilRemoved() throws {
+        let read = Date(timeIntervalSince1970: 200)
+        var a = book(), b = a
+        a.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 8,
+                                      completed: false, modifiedAt: read)]
+        b.chapters = [ChapterProgress(url: "/1", title: "第一话", pageCount: 20, lastPage: 2,
+                                      completed: false, modifiedAt: read.addingTimeInterval(-1),
+                                      bookmarked: true, separateProgressClock: nil)]
+        var merged = try synced(a, b)
+        XCTAssertEqual(merged.chapters?.first?.bookmarked, true)
+        XCTAssertEqual(merged.chapters?.first?.lastPage, 8)
+        merged.chapters?[0].toggleBookmark(at: read.addingTimeInterval(1))
+        XCTAssertEqual(try synced(merged, b).chapters, merged.chapters)
     }
 
     func testConcurrentProgressRequiresChoiceButBookmarksMerge() {
@@ -178,7 +327,7 @@ extension ShelfMergeTests {
 }
 
 extension ShelfMergeTests {
-    func testChosenCurrentChapterProgressOverridesNewerUnchosenHistory() {
+    func testChosenCurrentChapterProgressOverridesNewerUnchosenHistory() throws {
         var local = book(), remote = local
         local.origin = ComicOrigin(sourceID: "source", mangaURL: "/comic", chapterURL: "/chapter/1", chapterTitle: "第一章")
         remote.origin = local.origin
@@ -190,5 +339,12 @@ extension ShelfMergeTests {
         let result = ShelfMerge.merge(local: ShelfState(books: [local]), remote: ShelfState(books: [remote]), baseline: [:], choices: [local.id: ProgressChoice(conflict: conflict, keepLocal: true)])
         XCTAssertEqual(result.state.books[0].lastPage, 2)
         XCTAssertEqual(result.state.books[0].chapters?[0].lastPage, 2)
+
+        // The device whose later position was rejected receives the choice on its next sync.
+        remote.chapters?[0].toggleBookmark(at: Date(timeIntervalSince1970: 300))
+        let next = try synced(result.state.books[0], remote)
+        XCTAssertEqual(next.lastPage, 2)
+        XCTAssertEqual(next.chapters?[0].lastPage, 2)
+        XCTAssertEqual(next.chapters?[0].bookmarked, true)
     }
 }

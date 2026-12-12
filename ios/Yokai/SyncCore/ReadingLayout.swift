@@ -10,6 +10,14 @@ struct ReadingFrame: Equatable, Identifiable {
     let segments: [ReadingSegment]
 }
 enum ReadingLayout {
+    /// A source page may be the second page of a spread or span two frames.
+    /// Preserve a selected half only if the source page did not change.
+    static func frameID(for page: Int, in frames: [ReadingFrame], preserving previous: ReadingSegment? = nil) -> Int? {
+        if let previous, previous.page == page, previous.half != nil,
+           let match = frames.first(where: { $0.segments.contains(previous) }) { return match.id }
+        return frames.first { $0.segments.contains { $0.page == page } }?.id
+    }
+
     static func frames(count: Int, wide: Set<Int>, double: Bool, split: Bool, rightFirst: Bool, shift: Bool) -> [ReadingFrame] {
         var frames: [ReadingFrame] = []
         var page = 0

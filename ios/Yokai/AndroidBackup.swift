@@ -95,7 +95,10 @@ private func validAndroidMemo(_ raw: String) -> String {
 }
 
 enum AndroidBackupService {
-    @MainActor static func restore(_ url: URL, library: ComicLibrary, extensions: ExtensionStore, appPreferences: Bool = true, sourcePreferences: Bool = true) async throws {
+    @MainActor static func restore(_ url: URL, library: ComicLibrary, extensions: ExtensionStore,
+                                   appPreferences: Bool = true, sourcePreferences: Bool = true,
+                                   rebuild: Bool = false) async throws {
+        if !rebuild { try library.requireLoaded() }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         guard ["json", "tmb", "tachibk", "gz"].contains(url.pathExtension.lowercased()),
@@ -126,7 +129,7 @@ enum AndroidBackupService {
             android = imported; state = try imported.shelf()
         }
         try ShelfMerge.validate(state)
-        let current = library.snapshot()
+        let current = rebuild ? ShelfState() : library.snapshot()
         var restored: ShelfState
         if android != nil || tachimanga { restored = AndroidBackupMerge.restore(current: current, backup: state) }
         else {
@@ -139,11 +142,17 @@ enum AndroidBackupService {
             for index in restored.books.indices where existingShelf.contains(restored.books[index].id) { restored.books[index].inLibrary = true }
         }
         try ShelfMerge.validate(restored)
+        if rebuild {
+            guard !restored.books.isEmpty else { throw SourceError.message("备份中没有漫画，已保留原书架。") }
+            _ = try library.verifyRebuildSource()
+        }
         // Write chapter caches before publishing the merged shelf, so an I/O
         // failure cannot leave newly imported titles without their chapter list.
         if let android { for manga in android.manga { try library.cacheImportedDetails(manga.details, bookID: manga.bookID) } }
         if let native { for (id, details) in native.details ?? [:] { try library.cacheImportedDetails(details, bookID: id) } }
-        library.acceptSync(restored, captured: current)
+        if rebuild { try library.rebuildFromBackup(restored) }
+        else { library.acceptSync(restored, captured: current) }
+        try await library.flushPendingSaves()
         if let android {
             let _: Bool = try await SourceEngine.call("storeAndroidBackupExtras", ["extraFields": android.extraFields], as: Bool.self)
             if appPreferences { restoreAppPreferences(android.appPreferences, categories: android.categoryList) }
@@ -162,7 +171,6 @@ enum AndroidBackupService {
                 try await extensions.reloadPreferences()
             }
         }
-        try await library.flushPendingSaves()
     }
     private static let preferenceKeys = [
         "pref_keep_screen_on_key": "reader.keepAwake", "fullscreen": "reader.fullscreen", "pref_show_page_number_key": "reader.showPageNumber",
@@ -264,6 +272,7 @@ enum AndroidBackupService {
         return mode | (orientation << 3)
     }
     @MainActor static func export(library: ComicLibrary, extensions: ExtensionStore, appPreferences: Bool, sourcePreferences: Bool) async throws -> URL {
+        try library.requireLoaded()
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd_HH-mm"
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("yokai_\(formatter.string(from: Date())).tachibk")
         var manga: [[String: Any]] = []

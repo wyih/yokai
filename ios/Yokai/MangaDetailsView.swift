@@ -175,16 +175,16 @@ struct SourceDetailsView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu("下载", systemImage: "arrow.down.circle") {
                     Button("下载下一章") { if let chapter = nextUnread { enqueue(chapter) } }
-                    Button("下载接下来 5 个未读章节") { for chapter in unreadChapters.prefix(5) { enqueue(chapter) } }
-                    Button("下载全部未读章节") { for chapter in unreadChapters { enqueue(chapter) } }
-                    Button("下载全部章节") { for chapter in allChapters { enqueue(chapter) } }
+                    Button("下载接下来 5 个未读章节") { enqueue(Array(unreadChapters.prefix(5))) }
+                    Button("下载全部未读章节") { enqueue(unreadChapters) }
+                    Button("下载全部章节") { enqueue(allChapters) }
                 }.disabled(allChapters.isEmpty)
                 Menu("章节操作", systemImage: "ellipsis") {
                     Button(selectingChapters ? "完成选择" : "选择章节") { selectingChapters.toggle() }
                     if selectingChapters {
                         Button("全选当前列表") { chosenChapters = Set(displayedChapters.map(\.url)) }
                         Button("取消全选") { chosenChapters = [] }
-                        Button("下载所选章节") { for chapter in selectedChapters { enqueue(chapter) } }
+                        Button("下载所选章节") { enqueue(selectedChapters) }
                         Button("标记所选为已读") { mark(selectedChapters, completed: true) }
                         Button("标记所选为未读") { mark(selectedChapters, completed: false) }
                     }
@@ -418,9 +418,11 @@ struct SourceDetailsView: View {
         }
         chosenChapters = []; selectingChapters = false
     }
-    private func enqueue(_ chapter: SourceChapter) {
+    private func enqueue(_ chapter: SourceChapter) { enqueue([chapter]) }
+    private func enqueue(_ chapters: [SourceChapter]) {
+        guard !chapters.isEmpty else { return }
         _ = ensureBook()
-        downloads.enqueue(source: source, manga: information, chapter: chapter)
+        downloads.enqueue(source: source, manga: information, chapters: chapters)
     }
     private func load() async {
         guard !busy else { return }; busy = true; error = nil

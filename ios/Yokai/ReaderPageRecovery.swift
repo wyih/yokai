@@ -1,5 +1,47 @@
 import UIKit
+import ImageIO
 import ZIPFoundation
+
+extension ChapterArchive {
+    /// Scan only uncached pages. A repaired loose file takes precedence over
+    /// its old CBZ entry, just as it does when loading the image for display.
+    static func imageSizes(directory: URL, count: Int, known: [Int: CGSize] = [:]) -> [Int: CGSize] {
+        var sizes = known
+        var missing: [String: Int] = [:]
+        for index in 0..<count where sizes[index] == nil {
+            if Task.isCancelled { return sizes }
+            let name = String(format: "%06d", index)
+            let file = directory.appendingPathComponent(name)
+            if let size = pixelSize(CGImageSourceCreateWithURL(file as CFURL, nil)) {
+                sizes[index] = size
+            } else {
+                missing[name] = index
+            }
+        }
+        guard !missing.isEmpty, !Task.isCancelled,
+              let archive = try? Archive(url: directory.appendingPathComponent("chapter.cbz"), accessMode: .read, pathEncoding: nil) else { return sizes }
+        for entry in archive {
+            if Task.isCancelled { break }
+            let name = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
+            // Match readerImage's first entry for duplicate basenames.
+            guard let index = missing.removeValue(forKey: name) else { continue }
+            sizes[index] = autoreleasepool {
+                var data = Data()
+                guard (try? archive.extract(entry, consumer: { data.append($0) })) != nil else { return nil }
+                return pixelSize(CGImageSourceCreateWithData(data as CFData, nil))
+            }
+            if missing.isEmpty { break }
+        }
+        return sizes
+    }
+
+    private static func pixelSize(_ source: CGImageSource?) -> CGSize? {
+        guard let source, let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return CGSize(width: width, height: height)
+    }
+}
 
 enum ReaderPageFailure {
     case missing, unreadable

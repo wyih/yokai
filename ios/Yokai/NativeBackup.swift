@@ -14,6 +14,7 @@ enum NativeBackup {
         || ["appearance", "accent", "readerMode", "rightToLeft", "readerBackground", "trimBorders", "autoScrollSpeed"].contains(key)
     }
     @MainActor static func export(library: ComicLibrary, extensions: ExtensionStore, appPreferences: Bool, sourcePreferences: Bool) async throws -> Data {
+        try library.requireLoaded()
         var backup = NativeShelfBackup(shelf: library.snapshot())
         backup.details = Dictionary(uniqueKeysWithValues: library.books.compactMap { book in library.cachedDetails(for: book).map { (book.id, $0) } })
         if appPreferences {

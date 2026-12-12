@@ -36,10 +36,13 @@ final class DownloadStore: ObservableObject {
     private var backgroundExpired = false
     private let continued = DownloadBackgroundExecution()
     private let file: URL
+    private let writer: JSONFileWriter<[ChapterDownload]>
+    private var progressSave: Task<Void, Never>?
     private let monitor = NWPathMonitor()
     private var extensionObserver: AnyCancellable?
     init(directory: URL? = nil) {
         file = (directory ?? YokaiStorage.support).appendingPathComponent("downloads.json")
+        writer = JSONFileWriter(file: file)
         jobs = (try? JSONDecoder().decode([ChapterDownload].self, from: Data(contentsOf: file))) ?? []
         for i in jobs.indices where jobs[i].state == .downloading { jobs[i].state = .queued }
         for i in jobs.indices where jobs[i].state == .paused && jobs[i].error == "后台时间已结束，将在回到 App 后继续。" { jobs[i].interruption = .backgroundTime }
@@ -65,23 +68,52 @@ final class DownloadStore: ObservableObject {
         resumeWorker()
     }
     @discardableResult func enqueue(source: MangaSource, manga: SourceManga, chapter: SourceChapter, forReading: Bool = false, userInitiated: Bool = true) -> String {
-        if let i = jobs.firstIndex(where: { $0.sourceID == source.id && $0.manga.url == manga.url && $0.chapter.url == chapter.url }) {
-            if jobs[i].state == .completed,
-               let library,
-               !FileManager.default.fileExists(atPath: library.chapterDirectory(bookID: ComicLibrary.hash(source.id + "\n" + manga.url), chapterURL: chapter.url).appendingPathComponent("chapter.json").path) {
-                jobs[i].state = .queued; jobs[i].completed = 0
-            } else if jobs[i].state != .completed && jobs[i].state != .downloading { jobs[i].state = .queued }
-            if forReading { jobs[i].forReading = true }
-            jobs[i].error = nil; jobs[i].interruption = nil
-            let id = jobs[i].id; save()
-            if userInitiated && !forReading && jobs[i].state != .completed { continued.request([id], jobs: jobs) }
-            resumeWorker(); return id
+        enqueue(source: source, manga: manga, chapters: [chapter], forReading: forReading, userInitiated: userInitiated)[0]
+    }
+
+    func enqueueUnread(source: MangaSource, manga: SourceManga, newestFirst chapters: [SourceChapter], book: ComicBook, userInitiated: Bool = true) {
+        guard !chapters.isEmpty else { return }
+        let read = Dictionary((book.chapters ?? []).map { ($0.url, $0.completed) }, uniquingKeysWith: { first, _ in first })
+        let unread = chapters.reversed().filter { read[$0.url] != true }
+        enqueue(source: source, manga: manga, chapters: unread, userInitiated: userInitiated)
+    }
+
+    // Return one ID per distinct chapter URL, in first-request order.
+    @discardableResult func enqueue(source: MangaSource, manga: SourceManga, chapters: [SourceChapter], forReading: Bool = false, userInitiated: Bool = true) -> [String] {
+        guard !chapters.isEmpty else { return [] }
+        var existing: [String: Int] = [:]
+        for (index, job) in jobs.enumerated() where job.sourceID == source.id && job.manga.url == manga.url {
+            if existing[job.chapter.url] == nil { existing[job.chapter.url] = index }
         }
-        let job = ChapterDownload(sourceID: source.id, manga: manga, chapter: chapter, forReading: forReading)
-        if forReading { jobs.insert(job, at: 0) } else { jobs.append(job) }
+        lazy var bookID = ComicLibrary.hash(source.id + "\n" + manga.url)
+        var next = jobs
+        var additions: [ChapterDownload] = []
+        var seen = Set<String>(), requested = Set<String>()
+        var ids: [String] = []
+        for chapter in chapters where seen.insert(chapter.url).inserted {
+            var job: ChapterDownload
+            if let index = existing[chapter.url] {
+                job = jobs[index]
+                if job.state == .completed, let library,
+                   !FileManager.default.fileExists(atPath: library.chapterDirectory(bookID: bookID, chapterURL: chapter.url).appendingPathComponent("chapter.json").path) {
+                    job.state = .queued; job.completed = 0; job.received = 0; job.total = 0
+                } else if job.state == .paused || job.state == .failed { job.state = .queued }
+                if forReading { job.forReading = true }
+                job.error = nil; job.interruption = nil
+                next[index] = job
+            } else {
+                job = ChapterDownload(sourceID: source.id, manga: manga, chapter: chapter, forReading: forReading)
+                additions.append(job)
+            }
+            ids.append(job.id)
+            if userInitiated && !forReading && job.state != .completed { requested.insert(job.id) }
+        }
+        if forReading { next.insert(contentsOf: additions, at: 0) } else { next.append(contentsOf: additions) }
+        jobs = next
         save()
-        if userInitiated && !forReading { continued.request([job.id], jobs: jobs) }
-        resumeWorker(); return job.id
+        if !requested.isEmpty { continued.request(requested, jobs: jobs) }
+        resumeWorker()
+        return ids
     }
     func pause(_ id: String) { update(id) { if $0.state != .completed { $0.state = .paused; $0.interruption = nil; $0.error = nil } } }
     func resume(_ id: String, userInitiated: Bool = true) {
@@ -132,6 +164,8 @@ final class DownloadStore: ObservableObject {
         save(); resumeWorker()
     }
     func beginBackground() {
+        // Flush before any early return, including an active continued-processing task.
+        if progressSave != nil || !workers.isEmpty { save() }
         #if !targetEnvironment(macCatalyst)
         guard !workers.isEmpty, !continued.active, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "漫画下载") { [weak self] in
@@ -155,9 +189,26 @@ final class DownloadStore: ObservableObject {
     }
     private func endBackground() { if backgroundTask != .invalid { UIApplication.shared.endBackgroundTask(backgroundTask); backgroundTask = .invalid } }
     private func save() {
-        do { try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true); try JSONEncoder().encode(jobs).write(to: file, options: .atomic) }
+        progressSave?.cancel(); progressSave = nil
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try writer.writeSynchronously(jobs)
+        }
         catch { library?.errorMessage = "无法保存下载队列：" + error.localizedDescription }
         continued.report(jobs)
+    }
+    private func scheduleProgressSave() {
+        // Keep the first deadline even when images arrive continuously.
+        guard progressSave == nil else { return }
+        progressSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            progressSave = nil
+            writer.write(jobs) { [weak self] error in
+                if let error { self?.library?.errorMessage = "无法保存下载队列：" + error }
+            }
+            continued.report(jobs)
+        }
     }
     private func update(_ id: String, _ change: (inout ChapterDownload) -> Void) {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }; change(&jobs[i]); save()
@@ -173,9 +224,14 @@ final class DownloadStore: ObservableObject {
     }
     private func resumeWorker() {
         guard library != nil, extensions?.busy == false, !backgroundExpired else { return }
+        func nextJob(readingOnly: Bool) -> ChapterDownload? {
+            jobs.first { job in
+                job.state == .queued && (!readingOnly || job.forReading == true)
+                    && workers[job.sourceID] == nil && allowed(job)
+            }
+        }
         while workers.count < 5 {
-            let queued = jobs.filter { $0.state == .queued && workers[$0.sourceID] == nil && allowed($0) }
-            guard let job = queued.first(where: { $0.forReading == true }) ?? queued.first else { break }
+            guard let job = nextJob(readingOnly: true) ?? nextJob(readingOnly: false) else { break }
             workers[job.sourceID] = Task {
                 await run(job)
                 workers.removeValue(forKey: job.sourceID)
@@ -187,6 +243,9 @@ final class DownloadStore: ObservableObject {
         }
     }
     private func run(_ job: ChapterDownload) async {
+        // Pause/cancel can win the race between scheduling and starting a worker.
+        guard let current = jobs.first(where: { $0.id == job.id }), current.state == .queued,
+              !backgroundExpired, allowed(current) else { return }
         guard let library, let source = extensions?.sources.first(where: { $0.id == job.sourceID }) else { update(job.id) { $0.state = .failed; $0.error = "请安装此漫画源插件。" }; return }
         update(job.id) { $0.state = .downloading; $0.error = nil }
         var pageCheckpoint: URL?
@@ -206,8 +265,16 @@ final class DownloadStore: ObservableObject {
             }
             guard !pages.isEmpty else { throw SourceError.message("此章节没有可阅读的图片。") }
             guard canContinue(job.id) else { return }
-            var ready = Set(pages.indices.filter { ChapterArchive.imageSize(directory: directory, index: $0) != nil })
-            updateProgress(job.id, ready: ready, total: pages.count)
+            var ready = await Task.detached(priority: .utility) {
+                Set(ChapterArchive.imageSizes(directory: directory, count: pages.count).keys)
+            }.value
+            guard canContinue(job.id) else { return }
+            var prefix = 0
+            func publishProgress() {
+                while ready.contains(prefix) { prefix += 1 }
+                updateProgress(job.id, completed: prefix, received: ready.count, total: pages.count)
+            }
+            publishProgress()
             let missing = pages.indices.filter { !ready.contains($0) }
             try await withThrowingTaskGroup(of: Int.self) { group in
                 var remaining = missing.makeIterator()
@@ -218,7 +285,7 @@ final class DownloadStore: ObservableObject {
                 }
                 addNext(); addNext()
                 while let index = try await group.next() {
-                    ready.insert(index); updateProgress(job.id, ready: ready, total: pages.count)
+                    ready.insert(index); publishProgress()
                     if canContinue(job.id) { addNext() } else { group.cancelAll() }
                 }
             }
@@ -254,10 +321,12 @@ final class DownloadStore: ObservableObject {
         if !allowed(current) { update(id) { $0.state = .queued }; return false }
         return true
     }
-    private func updateProgress(_ id: String, ready: Set<Int>, total: Int) {
-        var prefix = 0
-        while ready.contains(prefix) { prefix += 1 }
-        update(id) { $0.total = total; $0.completed = prefix; $0.received = ready.count }
+    private func updateProgress(_ id: String, completed: Int, received: Int, total: Int) {
+        guard let i = jobs.firstIndex(where: { $0.id == id }), jobs[i].state == .downloading else { return }
+        var job = jobs[i]
+        job.total = total; job.completed = completed; job.received = received
+        jobs[i] = job
+        scheduleProgressSave()
     }
     private static func fetchImage(sourceID: String, page: SourcePage, index: Int, directory: URL) async throws -> Int {
         try Task.checkCancellation()
@@ -275,7 +344,7 @@ final class DownloadStore: ObservableObject {
 
 enum ChapterArchive {
     static func hasCompleteArchive(directory: URL, count: Int) -> Bool {
-        guard let archive = try? Archive(url: directory.appendingPathComponent("chapter.cbz"), accessMode: .read), count > 0 else { return false }
+        guard count > 0, let archive = try? Archive(url: directory.appendingPathComponent("chapter.cbz"), accessMode: .read, pathEncoding: nil) else { return false }
         let names = Set(archive.filter { $0.uncompressedSize > 0 }.map { URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent })
         return (0..<count).allSatisfy { names.contains(String(format: "%06d", $0)) }
     }

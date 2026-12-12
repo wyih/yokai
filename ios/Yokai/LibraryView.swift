@@ -197,6 +197,11 @@ struct LibraryView: View {
             .task { options = .load(); rebuildMetrics() }
             .task(id: shelf.map(\.id)) { await library.refreshDownloadedChapters(bookIDs: Set(shelf.map(\.id))) }
             .onChange(of: library.changeCount) { _, _ in rebuildMetrics() }
+            .onChange(of: library.categories) { old, new in
+                guard category != "all", category != "default" else { return }
+                let changes = ComicLibrary.categoryChanges(from: old, to: new)
+                category = changes.renamed[category] ?? (changes.removed.contains(category) ? "all" : category)
+            }
             .onReceive(library.$downloadedChapters) { rebuildMetrics(downloaded: $0) }
             .onChange(of: options) { _, value in value.save() }
             .sheet(isPresented: $showingMore, onDismiss: { options = .load() }) { MoreView() }
@@ -315,9 +320,7 @@ struct LibraryView: View {
         for book in shelf where chosen.contains(book.id) {
             do {
                 if let (source, details) = try await getDetails(book) {
-                    for chapter in details.chapters.reversed() where book.chapters?.first(where: { $0.url == chapter.url })?.completed != true {
-                        downloads.enqueue(source: source, manga: details.manga, chapter: chapter)
-                    }
+                    downloads.enqueueUnread(source: source, manga: details.manga, newestFirst: details.chapters, book: book)
                 }
             } catch { library.errorMessage = book.title + "：" + error.localizedDescription }
         }
@@ -497,6 +500,10 @@ struct CategoryAssignmentView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { library.setCategories(library.categoryNames.filter { selected.contains($0) }, bookIDs: bookIDs); dismiss() } }
             }
             .task { let books = library.books.filter { bookIDs.contains($0.id) }; selected = Set(books.first?.categories ?? []); for book in books.dropFirst() { selected.formIntersection(book.categories ?? []) } }
+            .onChange(of: library.categories) { old, new in
+                let changes = ComicLibrary.categoryChanges(from: old, to: new)
+                selected = Set(selected.subtracting(changes.removed).map { changes.renamed[$0] ?? $0 })
+            }
         }
     }
 }

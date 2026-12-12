@@ -73,10 +73,15 @@ struct ReaderView: View {
     private var doublePage: Bool { layout == "double" || (layout == "automatic" && viewport.width > viewport.height) }
     private var splitPage: Bool { layout == "split" || (layout == "automatic" && !doublePage && splitPortrait) }
     private var readingFrames: [ReadingFrame] {
-        ReadingLayout.frames(count: book.pageCount, wide: Set(imageWidths.filter(\.value).map(\.key)),
+        // Scrolling tracks source pages only. Leaving this list empty also makes
+        // a return to the very same layout trigger the frame remapping below.
+        guard !continuous else { return [] }
+        return ReadingLayout.frames(count: book.pageCount, wide: Set(imageWidths.filter(\.value).map(\.key)),
             double: doublePage, split: splitPage, rightFirst: (mode == "rtl") != invertDoublePages, shift: shiftDoublePage)
     }
-    private var scanID: String { directory.path + "-" + String(currentDownload?.completed ?? 0) + "-" + String(book.pageCount) + "-" + String(continuous) + "-" + String(document?.pageCount ?? 0) }
+    private var scanID: String {
+        "\(directory.path)-\(currentDownload?.completed ?? 0)-\(book.pageCount)-\(continuous)-\(document?.pageCount ?? 0)-\(pageReloadVersion)"
+    }
     private var effectiveTrim: Bool { readerSettings.trimBorders ?? trimBorders }
     private var scale: String { readerSettings.scale ?? defaultScale }
     private var orientation: String { readerSettings.orientation ?? defaultOrientation }
@@ -103,6 +108,7 @@ struct ReaderView: View {
     @State private var imageMessage: String?
     @State private var viewport = CGSize.zero
     @State private var pageImageSizes: [Int: CGSize] = [:]
+    @State private var invalidatedImageSizes: Set<Int> = []
     @State private var sizeScanDirectory = ""
     private var imageWidths: [Int: Bool] {
         sizeScanDirectory == directory.path ? pageImageSizes.mapValues { $0.width > $0.height } : [:]
@@ -117,6 +123,7 @@ struct ReaderView: View {
     }
 
     var body: some View {
+        let frames = readingFrames
         GeometryReader { geometry in
         ZStack {
             Group {
@@ -200,10 +207,10 @@ struct ReaderView: View {
                     }
                 } else { ProgressView().tint(.gray) }
             } else {
-                NativePageReader(page: $displayFrame, pages: readingFrames.map(\.id),
+                NativePageReader(page: pagerSelection(in: frames), pages: frames.map(\.id),
                                  vertical: mode == "verticalPager", reversed: mode == "rtl", animate: animate, onBoundary: { direction in openAdjacent(direction) }) { index in
                     AnyView(HStack(spacing: 2) {
-                        if let frame = readingFrames.first(where: { $0.id == index }) {
+                        if let frame = frames.first(where: { $0.id == index }) {
                             ForEach(Array(frame.segments.enumerated()), id: \.offset) { _, segment in
                             ComicPage(directory: directory, format: book.format, document: document, index: segment.page, fit: true,
                                       trimBorders: effectiveTrim, scale: scale, zoomStart: effectiveZoomStart, cacheVersion: currentDownload?.received ?? currentDownload?.completed ?? 0,
@@ -322,10 +329,9 @@ struct ReaderView: View {
             jump(to: book.lastPage)
         }
         .task(id: scanID) { await scanImageSizes() }
-        .onChange(of: readingFrames) { old, new in
+        .onChange(of: frames) { old, new in
             let previous = old.first { $0.id == displayFrame }?.segments.first
-            displayFrame = new.first { frame in frame.segments.contains { $0.page == (previous?.page ?? page ?? book.lastPage) && $0.half == previous?.half } }?.id
-                ?? new.first { frame in frame.segments.contains { $0.page == (page ?? book.lastPage) } }?.id
+            displayFrame = ReadingLayout.frameID(for: page ?? book.lastPage, in: new, preserving: previous)
             recordVisibleFrame()
         }
         .onChange(of: displayFrame) { _, _ in recordVisibleFrame() }
@@ -531,12 +537,17 @@ struct ReaderView: View {
         }
     }
     private func pageKey(_ index: Int) -> String { directory.path + "/" + String(index) }
+    private func refreshPage(_ index: Int) {
+        // Keep the existing layout until the replacement measurement arrives.
+        invalidatedImageSizes.insert(index)
+        pageReloadVersion += 1
+    }
     private func retryPage(_ index: Int) {
         let key = pageKey(index)
         guard !repairingPages.contains(key) else { return }
         if book.origin == nil {
             if book.format == .pdf { document = PDFDocument(url: directory.appendingPathComponent("comic.pdf")) }
-            pageReloadVersion += 1
+            refreshPage(index)
             return
         }
         guard let source = currentSource, let chapter = currentChapter else { imageMessage = "请先安装此漫画的图源插件。"; return }
@@ -550,7 +561,7 @@ struct ReaderView: View {
             defer { repairingPages.remove(key) }
             do {
                 try await ReaderPageRecovery.reload(sourceID: source.id, chapter: chapter, index: index, directory: folder)
-                if directory == folder { pageReloadVersion += 1 }
+                if directory == folder { refreshPage(index) }
             } catch { if directory == folder { imageMessage = error.localizedDescription } }
         }
     }
@@ -575,12 +586,18 @@ struct ReaderView: View {
     @AppStorage("tapZones.pager.invert", store: YokaiStorage.defaults) private var pagerInvert = "none"
     @AppStorage("tapZones.webtoon.invert", store: YokaiStorage.defaults) private var webtoonInvert = "none"
 
+    private func pagerSelection(in frames: [ReadingFrame]) -> Binding<Int?> {
+        // The new controller can ask for its initial page before onChange runs.
+        Binding(get: { displayFrame ?? ReadingLayout.frameID(for: page ?? book.lastPage, in: frames) },
+                set: { displayFrame = $0 })
+    }
+
     private func jump(to target: Int) {
         restoringPosition = true
         page = target
         scrollTarget = target
         scrollJump += 1
-        displayFrame = readingFrames.first { frame in frame.segments.contains { $0.page == target } }?.id
+        displayFrame = ReadingLayout.frameID(for: target, in: readingFrames)
     }
 
     private func recordVisibleFrame() {
@@ -599,7 +616,6 @@ struct ReaderView: View {
     }
     private func scanImageSizes() async {
         let identity = scanID, folder = directory, count = book.pageCount
-        let known = sizeScanDirectory == folder.path ? pageImageSizes : [:]
         let sizes: [Int: CGSize]
         if book.format == .pdf {
             guard let document else { return }
@@ -608,15 +624,17 @@ struct ReaderView: View {
                 return (index, bounds.size)
             })
         } else {
-            sizes = await Task.detached {
-                var result = known
-                for index in 0..<count where result[index] == nil {
-                    if let size = ChapterArchive.imageSize(directory: folder, index: index) { result[index] = size }
-                }
-                return result
-            }.value
+            var known = sizeScanDirectory == folder.path ? pageImageSizes : [:]
+            for index in invalidatedImageSizes { known[index] = nil }
+            let scan = Task.detached { [known] in
+                ChapterArchive.imageSizes(directory: folder, count: count, known: known)
+            }
+            sizes = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
         }
-        if identity == scanID && !Task.isCancelled { pageImageSizes = sizes; sizeScanDirectory = folder.path }
+        guard identity == scanID, !Task.isCancelled else { return }
+        pageImageSizes = sizes
+        sizeScanDirectory = folder.path
+        invalidatedImageSizes.removeAll()
     }
 
     private func tapAction(_ location: CGPoint, size: CGSize) -> String {
@@ -695,10 +713,11 @@ struct ReaderView: View {
         guard prefetchedChapter != book.origin?.chapterURL, let current = orderedChapters.firstIndex(where: { $0.url == book.origin?.chapterURL }),
               let origin = book.origin, let source = extensions.sources.first(where: { $0.id == origin.sourceID }), let details = library.cachedDetails(for: book) else { return }
         prefetchedChapter = origin.chapterURL
-        for chapter in orderedChapters.dropFirst(current + 1).prefix(aheadChapters) {
+        let pending = orderedChapters.dropFirst(current + 1).prefix(aheadChapters).filter { chapter in
             let folder = library.chapterDirectory(bookID: book.id, chapterURL: chapter.url)
-            if !FileManager.default.fileExists(atPath: folder.appendingPathComponent("chapter.json").path) { downloads.enqueue(source: source, manga: details.manga, chapter: chapter, userInitiated: false) }
+            return !FileManager.default.fileExists(atPath: folder.appendingPathComponent("chapter.json").path)
         }
+        downloads.enqueue(source: source, manga: details.manga, chapters: pending, userInitiated: false)
     }
 
 }

@@ -11,6 +11,13 @@ private struct ShelfBackupDocument: FileDocument {
 }
 
 struct BackupSettingsView: View {
+    private struct RestoreInput {
+        let url: URL
+        let pickerCopy: Bool
+        func discardCopy() {
+            if pickerCopy { try? FileManager.default.removeItem(at: url) }
+        }
+    }
     var incomingURL: URL? = nil
     @EnvironmentObject private var library: ComicLibrary
     @EnvironmentObject private var extensions: ExtensionStore
@@ -19,6 +26,8 @@ struct BackupSettingsView: View {
     @State private var backup = ShelfBackupDocument()
     @State private var error: String?
     @State private var restored = false
+    @State private var recovery: RestoreInput?
+    @State private var rebuilt = false
     @State private var working = false
     @AppStorage("backup.format", store: YokaiStorage.defaults) private var format = "android"
     @State private var appPreferences = true
@@ -35,7 +44,7 @@ struct BackupSettingsView: View {
                 NavigationLink("自动备份") { AutomaticBackupSettingsView() }
                 if let incomingURL {
                     LabeledContent("待恢复的备份", value: incomingURL.lastPathComponent)
-                    Button("恢复这份备份") { Task { await restore(incomingURL) } }.disabled(working)
+                    Button("恢复这份备份") { requestRestore(RestoreInput(url: incomingURL, pickerCopy: false)) }.disabled(working)
                 }
                 Picker("备份格式", selection: $format) { Text("安卓 Yōkai (.tachibk)").tag("android"); Text("iOS (.json)").tag("json") }
                 Toggle("包含应用设置", isOn: $appPreferences)
@@ -44,6 +53,7 @@ struct BackupSettingsView: View {
                     Task {
                         working = true; defer { working = false }
                         do {
+                            try library.requireLoaded()
                             if format == "android" {
                                 await extensions.start()
                                 let file = try await AndroidBackupService.export(library: library, extensions: extensions, appPreferences: appPreferences, sourcePreferences: sourcePreferences)
@@ -66,21 +76,30 @@ struct BackupSettingsView: View {
         .sheet(isPresented: $importing) {
             BackupImportPicker { url in
                 importing = false
-                if let url {
-                    Task {
-                        defer { try? FileManager.default.removeItem(at: url) }
-                        await restore(url)
-                    }
-                }
+                if let url { requestRestore(RestoreInput(url: url, pickerCopy: true)) }
             }
         }
-        .alert("恢复完成", isPresented: $restored) { Button("好", role: .cancel) {} } message: { Text("已合并备份中的书架、分类、章节进度、书签和历史，保留已有的已读章节和书签。") }
+        .alert("从备份重建漫画书架？", isPresented: Binding(get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery) { input in
+            Button("保留原文件并重建") { Task { await restore(input, rebuild: true) } }
+            Button("取消", role: .cancel) { input.discardCopy() }
+        } message: { input in
+            Text("原书架无法解析，无法合并阅读记录。将保留原书架文件的副本，并使用「\(input.url.lastPathComponent)」中的记录重建。")
+        }
+        .alert("恢复完成", isPresented: $restored) { Button("好", role: .cancel) {} } message: {
+            Text(rebuilt ? "已从备份重建漫画书架，原书架文件的副本已保留。" : "已合并备份中的书架、分类、章节进度、书签和历史。")
+        }
         .alert("备份失败", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) { Button("好", role: .cancel) { error = nil } } message: { Text(error ?? "") }
     }
-    private func restore(_ url: URL) async {
-        working = true; defer { working = false }
+    private func requestRestore(_ input: RestoreInput) {
+        if library.canRebuildFromBackup { recovery = input }
+        else { Task { await restore(input) } }
+    }
+    private func restore(_ input: RestoreInput, rebuild: Bool = false) async {
+        working = true; defer { working = false; input.discardCopy() }
         do {
-            try await AndroidBackupService.restore(url, library: library, extensions: extensions, appPreferences: appPreferences, sourcePreferences: sourcePreferences)
+            try await AndroidBackupService.restore(input.url, library: library, extensions: extensions,
+                appPreferences: appPreferences, sourcePreferences: sourcePreferences, rebuild: rebuild)
+            rebuilt = rebuild
             restored = true
         } catch { self.error = error.localizedDescription }
     }

@@ -94,6 +94,7 @@ final class WebDAVSync: ObservableObject {
         running = true
         defer { running = false }
         do {
+            try library.requireLoaded()
             let client = DAVClient(configuration: configuration, password: DAVPassword.read())
             let url = try await client.prepare()
             for _ in 0..<3 {
@@ -104,8 +105,9 @@ final class WebDAVSync: ObservableObject {
                 if etag == nil || result.state != remote {
                     if !(try await client.write(result.state, to: url, etag: etag)) { continue }
                 }
-                baselines = Dictionary(uniqueKeysWithValues: result.state.books.map { ($0.id, $0.progressRevision) })
                 library.acceptSync(result.state, captured: captured)
+                try await library.flushPendingSaves()
+                baselines = Dictionary(uniqueKeysWithValues: result.state.books.map { ($0.id, $0.progressRevision) })
                 choices = [:]
                 lastSync = Date()
                 YokaiStorage.defaults.set(try JSONEncoder().encode(baselines), forKey: "webdavBaseline")

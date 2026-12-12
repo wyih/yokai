@@ -26,6 +26,7 @@
 - 签名与设备参数从相邻 `health_monitor/private/qiye-renewal/config.json` 读取。沿用同 bundle/team，安装对象必须是同时包含 `Engine.jar`、`compat.jar`、`Extensions`、`lib/lib/modules` 和 `WebAssets` 的完整 `ReadingHub.app`。
 - 检查包为 iPhoneOS arm64、`HubQiyeCommit` 对应本次源码、所有共享资源内容一致、没有一次性迁移权限，正式二进制不包含测试脚本入口。签名复用有效描述文件及匹配的本地证书，只使用已批准的 application/team/get-task-allow 权限，验证 codesign 与 IPA ZIP 完整性。
 - 需要续期时复用 `health_monitor/scripts/renew-qiye.py` 与 `xcode_account.py` 已有流程：检查本机登录及钥匙串状态，通过受保护 Xcode 申请描述文件，不修改或清空账户。手机离线、Mac 锁屏或证书暂不可用时保留阶段记录，留待下次继续。
+- 从书房 0.1.39 起，栖页会将最新阅读进度和时长单独保存到 `Library/Application Support/QiyeReader/reading-state.json`，完整保存书库后可能将它合并回 `library.json`。安装前后如有该文件或 `Library/Application Support/Yokai/downloads.json`，一并只读留存并核对。若期间有新阅读或下载，按实际更新核对，保留较新的记录。
 - 安装前后通过 `devicectl` 只读复制两份 `Library/Application Support/{QiyeReader,Yokai}/library.json`，记录 Documents 文件路径与大小，核对保留情况。复制命令不得使用 `--remove-existing-content true`。只覆盖安装，不卸载。尝试启动；手机锁屏拒绝启动时记录真实结果，已安装版本与数据核对仍需完成。
 - 安装成功且两库/文档核对通过后，在 `health_monitor/build/qiye-renewal.lock` 上取得排他锁，备份旧固定包、配置和状态到本次忽略目录，再将新 IPA 更新为 `private/qiye-renewal/source.ipa`，同步 `config.json` 与 `state.json` 的版本/build、签名到期时间和安装时间。保留设备与团队信息。最后运行普通 `python3 scripts/renew-qiye.py` 验证配置，不用 `--force` 或 `--install`。
 - 自动续签任务负责已配置版本的续期；本更新任务负责更换版本。续签任务从本地配置读取当前版本，不在任务提示中重复固定版本，避免两处信息不一致。

@@ -110,6 +110,8 @@ final class ComicLibrary: ObservableObject {
     let root: URL
     private let metadata: URL
     private var loaded = true
+    private var unreadableDigest: SHA256.Digest?
+    var canRebuildFromBackup: Bool { unreadableDigest != nil }
     private let writer: JSONFileWriter<ShelfState>
     private var pendingSave: Task<Void, Never>?
     private var detailsCache: [String: SourceDetails] = [:]
@@ -132,12 +134,23 @@ final class ComicLibrary: ObservableObject {
         do {
             try manager.createDirectory(at: self.root, withIntermediateDirectories: true)
             try manager.createDirectory(at: metadata.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if manager.fileExists(atPath: metadata.path) {
-                let state = try JSONDecoder().decode(ShelfState.self, from: Data(contentsOf: metadata))
+            let data: Data
+            do { data = try Data(contentsOf: metadata) }
+            catch CocoaError.fileReadNoSuchFile { return }
+            do {
+                let state = try JSONDecoder().decode(ShelfState.self, from: data)
                 try ShelfMerge.validate(state)
                 books = state.books
                 deleted = state.deleted
                 categories = state.categories ?? []
+            } catch {
+                // A temporary I/O failure or a future schema must never enable replacement.
+                struct Version: Decodable { let schema: Int }
+                if let schema = try? JSONDecoder().decode(Version.self, from: data).schema, ![1, 2].contains(schema) {
+                    throw error
+                }
+                unreadableDigest = SHA256.hash(data: data)
+                throw error
             }
         } catch {
             loaded = false
@@ -423,33 +436,46 @@ final class ComicLibrary: ObservableObject {
     }
 
     func markChapters(_ chapters: [SourceChapter], bookID: String, completed: Bool) {
-        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
-        var progress = books[index].chapters ?? []
-        for chapter in chapters {
-            let old = progress.first { $0.url == chapter.url }
-            progress.removeAll { $0.url == chapter.url }
-            let count = old?.pageCount ?? 1
-            progress.append(ChapterProgress(url: chapter.url, title: chapter.name, pageCount: count, lastPage: completed ? count - 1 : 0, completed: completed, lastRead: old?.lastRead, bookmarked: old?.bookmarked, bookmarkModifiedAt: old?.bookmarkModifiedAt, historyModifiedAt: old?.historyModifiedAt))
-            if books[index].origin?.chapterURL == chapter.url {
-                books[index].lastPage = completed ? books[index].pageCount - 1 : 0
-                books[index].progressRevision = UUID().uuidString
-            }
+        guard !chapters.isEmpty, let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        let selected = Set(chapters.map(\.url))
+        let previous = books[index].chapters ?? []
+        let byURL = Dictionary(uniqueKeysWithValues: previous.map { ($0.url, $0) })
+        var progress = previous.filter { !selected.contains($0.url) }
+        progress.reserveCapacity(progress.count + selected.count)
+        // A source can repeat a URL. Keep the title and order of its last occurrence.
+        var remaining = selected
+        let updates = chapters.reversed().compactMap { chapter -> ChapterProgress? in
+            guard remaining.remove(chapter.url) != nil else { return nil }
+            var row = byURL[chapter.url] ?? ChapterProgress(url: chapter.url, title: chapter.name,
+                pageCount: 1, lastPage: 0, completed: completed)
+            row.title = chapter.name
+            row.lastPage = completed ? row.pageCount - 1 : 0
+            row.completed = completed
+            row.modifiedAt = Date()
+            return row
         }
-        books[index].chapters = progress
-        if completed { markDuplicates(at: index, completedURLs: Set(chapters.map(\.url))) }
-        books[index].modifiedAt = Date(); save()
+        progress.append(contentsOf: updates.reversed())
+        var book = books[index]
+        if let url = book.origin?.chapterURL, selected.contains(url) {
+            book.lastPage = completed ? book.pageCount - 1 : 0
+            book.progressRevision = UUID().uuidString
+        }
+        book.chapters = progress
+        book.modifiedAt = Date()
+        books[index] = book
+        if completed { markDuplicates(at: index, completedURLs: selected) }
+        save()
     }
 
     func bookmarkChapter(_ chapter: SourceChapter, bookID: String) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         var chapters = books[index].chapters ?? []
         if let row = chapters.firstIndex(where: { $0.url == chapter.url }) {
-            chapters[row].bookmarked = !(chapters[row].bookmarked ?? false)
-            chapters[row].modifiedAt = Date()
-            chapters[row].bookmarkModifiedAt = Date()
+            chapters[row].toggleBookmark()
         } else {
             chapters.append(ChapterProgress(url: chapter.url, title: chapter.name, pageCount: 1,
-                                            lastPage: 0, completed: false, bookmarked: true, bookmarkModifiedAt: Date()))
+                                            lastPage: 0, completed: false, modifiedAt: .distantPast,
+                                            bookmarked: true, bookmarkModifiedAt: Date()))
         }
         books[index].chapters = chapters; books[index].modifiedAt = Date(); save()
     }
@@ -529,7 +555,7 @@ final class ComicLibrary: ObservableObject {
         for i in books.indices where books[i].categories?.contains(old) == true {
             books[i].categories = books[i].categories?.map { $0 == old ? name : $0 }; books[i].modifiedAt = Date()
         }
-        if YokaiStorage.defaults.string(forKey: "library.defaultCategory") == old { YokaiStorage.defaults.set(name, forKey: "library.defaultCategory") }
+        updateCategoryPreferences(renamed: [old: name])
         save()
     }
 
@@ -538,8 +564,39 @@ final class ComicLibrary: ObservableObject {
         for i in books.indices where books[i].categories?.contains(name) == true {
             books[i].categories?.removeAll { $0 == name }; books[i].modifiedAt = Date()
         }
-        if YokaiStorage.defaults.string(forKey: "library.defaultCategory") == name { YokaiStorage.defaults.removeObject(forKey: "library.defaultCategory") }
+        updateCategoryPreferences(removed: [name])
         save()
+    }
+
+    // The filters, preferences and category picker store names, but categories
+    // retain their IDs across a rename, including changes made on another device.
+    static func categoryChanges(from previous: [ShelfCategory], to current: [ShelfCategory])
+        -> (renamed: [String: String], removed: Set<String>) {
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        var renamed = [String: String](), removed = Set<String>()
+        for old in previous where !old.deleted {
+            guard let new = byID[old.id] else { continue }
+            if new.deleted { removed.insert(old.name) }
+            else if new.name != old.name { renamed[old.name] = new.name }
+        }
+        return (renamed, removed)
+    }
+
+    private func updateCategoryPreferences(renamed: [String: String] = [:], removed: Set<String> = []) {
+        guard !renamed.isEmpty || !removed.isEmpty else { return }
+        let defaults = YokaiStorage.defaults
+        if let current = defaults.string(forKey: "library.defaultCategory"), !current.isEmpty, current != "ask" {
+            if let name = renamed[current] { defaults.set(name, forKey: "library.defaultCategory") }
+            else if removed.contains(current) { defaults.removeObject(forKey: "library.defaultCategory") }
+        }
+        for key in ["library.updateCategories", "library.updateExcludedCategories",
+                    "downloads.newCategories", "downloads.newExcludedCategories", "downloads.removeExcludedCategories"] {
+            guard let names = defaults.stringArray(forKey: key) else { continue }
+            var seen = Set<String>()
+            let updated = names.filter { !removed.contains($0) }.map { renamed[$0] ?? $0 }
+                .filter { seen.insert($0).inserted }
+            if updated != names { defaults.set(updated, forKey: key) }
+        }
     }
 
     func reorderCategories(_ names: [String]) {
@@ -623,12 +680,53 @@ final class ComicLibrary: ObservableObject {
 
     func snapshot() -> ShelfState { ShelfState(books: books, deleted: deleted, categories: categories.isEmpty ? nil : categories) }
 
+    func requireLoaded() throws {
+        guard loaded else {
+            guard canRebuildFromBackup else {
+                throw SourceError.message("本机书架未能读取，已保留原文件。请检查文件是否可用、应用版本是否兼容，再重新打开应用。")
+            }
+            throw SourceError.message("本机书架未能读取，已保留原文件。请重新打开应用后再试，或在「备份与恢复」中从有效备份重建书架。")
+        }
+    }
+
+    func verifyRebuildSource() throws -> Data {
+        guard !loaded, let unreadableDigest else { throw SourceError.message("书架状态已变化，请重新选择备份。") }
+        let original = try Data(contentsOf: metadata)
+        guard SHA256.hash(data: original) == unreadableDigest else {
+            throw SourceError.message("本机书架文件已变化，请重新打开应用后再试。")
+        }
+        return original
+    }
+
+    // Only an explicit recovery can replace undecodable metadata. There are no
+    // queued writes while loaded is false. Keep the original even on success.
+    func rebuildFromBackup(_ restored: ShelfState) throws {
+        guard !restored.books.isEmpty else { throw SourceError.message("备份中没有漫画，已保留原书架。") }
+        try ShelfMerge.validate(restored)
+        let encoded = try JSONEncoder().encode(restored)
+        let original = try verifyRebuildSource()
+        let copy = metadata.deletingLastPathComponent().appendingPathComponent("library-unreadable-\(UUID().uuidString).json")
+        try original.write(to: copy, options: .withoutOverwriting)
+        try encoded.write(to: metadata, options: .atomic)
+        books = restored.books
+        categories = restored.categories ?? []
+        deleted = restored.deleted
+        self.unreadableDigest = nil
+        loaded = true
+        errorMessage = nil
+        changeCount += 1
+    }
+
     func acceptSync(_ remote: ShelfState, captured: ShelfState) {
+        guard loaded else { return }
         let previous = snapshot()
         var incomingCategories = Dictionary(uniqueKeysWithValues: (remote.categories ?? []).map { ($0.id, $0) })
         let capturedCategories = Dictionary(uniqueKeysWithValues: (captured.categories ?? []).map { ($0.id, $0) })
         for category in categories where category != capturedCategories[category.id] { incomingCategories[category.id] = category }
-        categories = incomingCategories.values.sorted { $0.order < $1.order }
+        let updatedCategories = incomingCategories.values.sorted { $0.order < $1.order }
+        let changes = Self.categoryChanges(from: categories, to: updatedCategories)
+        updateCategoryPreferences(renamed: changes.renamed, removed: changes.removed)
+        categories = updatedCategories
         // Preserve any local edits made while the network request was in flight.
         let capturedBooks = Dictionary(uniqueKeysWithValues: captured.books.map { ($0.id, $0) })
         var merged = Dictionary(uniqueKeysWithValues: remote.books.map { ($0.id, $0) })
@@ -662,6 +760,7 @@ final class ComicLibrary: ObservableObject {
     }
 
     func flushPendingSaves() async throws {
+        try requireLoaded()
         if pendingSave != nil { pendingSave?.cancel(); pendingSave = nil; writeSnapshot() }
         try await writer.flush()
     }

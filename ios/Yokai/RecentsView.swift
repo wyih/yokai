@@ -45,9 +45,7 @@ struct ChapterUpdate: Codable, Identifiable {
                     }
                 }
                 if YokaiStorage.defaults.bool(forKey: "downloads.newChapters"), shouldDownload(book) {
-                    for chapter in additions.reversed() where book.chapters?.first(where: { $0.url == chapter.url })?.completed != true {
-                        downloads.enqueue(source: source, manga: result.manga, chapter: chapter, userInitiated: false)
-                    }
+                    downloads.enqueueUnread(source: source, manga: result.manga, newestFirst: additions, book: book, userInitiated: false)
                 }
                 if YokaiStorage.defaults.integer(forKey: "downloads.removedPolicy") == 2, let old {
                     let remaining = Set(result.chapters.map(\.url))

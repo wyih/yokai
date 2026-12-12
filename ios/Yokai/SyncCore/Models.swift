@@ -27,11 +27,34 @@ struct ChapterProgress: Codable, Identifiable, Equatable, Sendable {
     var pageCount: Int
     var lastPage: Int
     var completed: Bool
-    var modifiedAt = Date()
+    // Progress only. A row created solely to hold a bookmark starts at .distantPast.
+    var modifiedAt = Date() {
+        didSet { separateProgressClock = true }
+    }
     var lastRead: Date?
     var bookmarked: Bool?
     var bookmarkModifiedAt: Date?
     var historyModifiedAt: Date?
+    // Missing in old JSON. New rows (including imports) and edits to old rows
+    // have an independent progress clock, even when two timestamps are equal.
+    var separateProgressClock: Bool? = true
+
+    fileprivate mutating func separateBookmarkClock() {
+        guard separateProgressClock == nil else { return }
+        // Legacy bookmark-only rows had a synthetic first page. For other old
+        // rows the original progress timestamp cannot be reconstructed.
+        if pageCount == 1, lastPage == 0, !completed, lastRead == nil,
+           historyModifiedAt == nil, bookmarkModifiedAt != nil {
+            modifiedAt = .distantPast
+        }
+        separateProgressClock = true
+    }
+
+    mutating func toggleBookmark(at date: Date = Date()) {
+        separateBookmarkClock()
+        bookmarked = bookmarked != true
+        bookmarkModifiedAt = date
+    }
 }
 
 struct ComicBook: Codable, Identifiable, Equatable, Sendable {
@@ -136,8 +159,9 @@ enum ShelfMerge {
             if divergent && choice == nil { conflicts.append(ProgressConflict(local: book, remote: other)) }
             let progress = choice.map { $0.keepLocal ? book : other } ?? (localChanged ? book : other)
             merged.lastPage = progress.lastPage
-            merged.lastRead = progress.lastRead
-            let history = (book.historyModifiedAt ?? book.lastRead ?? .distantPast) >= (other.historyModifiedAt ?? other.lastRead ?? .distantPast) ? book : other
+            let localHistory = historyOrder(book.lastRead, book.historyModifiedAt)
+            let remoteHistory = historyOrder(other.lastRead, other.historyModifiedAt)
+            let history = localHistory >= remoteHistory ? book : other
             merged.lastRead = history.lastRead
             merged.historyModifiedAt = history.historyModifiedAt
             merged.progressRevision = progress.progressRevision
@@ -152,26 +176,23 @@ enum ShelfMerge {
                 if mark.modifiedAt >= (bookmarks[mark.id]?.modifiedAt ?? .distantPast) { bookmarks[mark.id] = mark }
             }
             merged.bookmarks = bookmarks.values.sorted { $0.id < $1.id }
+            // On the next sync the device that lost a conflict still has its old
+            // chapter timestamp. Follow the changed book revision if both rows
+            // mirror the same current chapter and the other side is at baseline.
+            let currentMoved = book.origin?.chapterURL == other.origin?.chapterURL && book.lastPage != other.lastPage
+                && ((localChanged && other.progressRevision == baseline[book.id])
+                    || (remoteChanged && book.progressRevision == baseline[book.id]))
             var chapters = Dictionary(uniqueKeysWithValues: (other.chapters ?? []).map { ($0.id, $0) })
             for chapter in book.chapters ?? [] {
-                if chapter.modifiedAt >= (chapters[chapter.id]?.modifiedAt ?? .distantPast) { chapters[chapter.id] = chapter }
-            }
-            if choice != nil, let url = progress.origin?.chapterURL,
-               let selectedChapter = progress.chapters?.first(where: { $0.url == url }) {
-                chapters[url] = selectedChapter
-            }
-            for candidate in (other.chapters ?? []) + (book.chapters ?? []) {
-                guard let changed = candidate.bookmarkModifiedAt, var chapter = chapters[candidate.url],
-                      changed >= (chapter.bookmarkModifiedAt ?? .distantPast) else { continue }
-                chapter.bookmarked = candidate.bookmarked
-                chapter.bookmarkModifiedAt = changed
-                chapters[candidate.url] = chapter
-            }
-            for candidate in (other.chapters ?? []) + (book.chapters ?? []) {
-                guard var chapter = chapters[candidate.url],
-                      (candidate.historyModifiedAt ?? candidate.lastRead ?? .distantPast) >= (chapter.historyModifiedAt ?? chapter.lastRead ?? .distantPast) else { continue }
-                chapter.lastRead = candidate.lastRead; chapter.historyModifiedAt = candidate.historyModifiedAt
-                chapters[candidate.url] = chapter
+                guard let remote = chapters[chapter.id] else { chapters[chapter.id] = chapter; continue }
+                var keepLocal: Bool?
+                if chapter.url == progress.origin?.chapterURL {
+                    if let choice { keepLocal = choice.keepLocal }
+                    else if currentMoved, chapter.lastPage == book.lastPage, remote.lastPage == other.lastPage {
+                        keepLocal = localChanged
+                    }
+                }
+                chapters[chapter.id] = mergeChapter(chapter, remote, keepLocal: keepLocal)
             }
             merged.chapters = chapters.isEmpty ? nil : chapters.values.sorted { $0.id < $1.id }
             books[book.id] = merged
@@ -186,6 +207,45 @@ enum ShelfMerge {
                                 conflicts: conflicts.filter { books[$0.id] != nil })
     }
 
+    private static func mergeChapter(_ local: ChapterProgress, _ remote: ChapterProgress,
+                                     keepLocal: Bool?) -> ChapterProgress {
+        // A second sync must not migrate identical, previously one-sided legacy rows.
+        guard local != remote else { return local }
+        var local = local, remote = remote
+        local.separateBookmarkClock()
+        remote.separateBookmarkClock()
+        // Only break exact clock ties within the same kind of edit. Prefer the
+        // known page count, then an unread mark or a rewind over advancing.
+        func progressOrder(_ row: ChapterProgress) -> (Date, Int, Int, Int, String) {
+            (row.modifiedAt, row.pageCount, row.completed ? 0 : 1, -row.lastPage, row.title)
+        }
+        let useLocal = keepLocal ?? (progressOrder(local) >= progressOrder(remote))
+        var merged = useLocal ? local : remote
+
+        func bookmarkOrder(_ row: ChapterProgress) -> (Date, Int, Int) {
+            // Keep undated legacy bookmarks. For simultaneous dated edits removal wins.
+            if let date = row.bookmarkModifiedAt {
+                return (date, 1, row.bookmarked.map { $0 ? 1 : 2 } ?? 0)
+            }
+            return (.distantPast, 0, row.bookmarked.map { $0 ? 2 : 1 } ?? 0)
+        }
+        let bookmark = bookmarkOrder(local) >= bookmarkOrder(remote) ? local : remote
+        merged.bookmarked = bookmark.bookmarked
+        merged.bookmarkModifiedAt = bookmark.bookmarkModifiedAt
+
+        let localHistory = historyOrder(local.lastRead, local.historyModifiedAt)
+        let remoteHistory = historyOrder(remote.lastRead, remote.historyModifiedAt)
+        let history = localHistory >= remoteHistory ? local : remote
+        merged.lastRead = history.lastRead
+        merged.historyModifiedAt = history.historyModifiedAt
+        return merged
+    }
+
+    private static func historyOrder(_ read: Date?, _ edited: Date?) -> (Date, Date, Date) {
+        // An explicit clear wins a tie with a read at the same time.
+        (edited ?? read ?? .distantPast, edited ?? .distantPast, read ?? .distantFuture)
+    }
+
     static func validate(_ state: ShelfState) throws {
         guard [1, 2].contains(state.schema),
               Set(state.books.map(\.id)).count == state.books.count else { throw SyncError.invalidData }
@@ -195,7 +255,7 @@ enum ShelfMerge {
                   Set(book.bookmarks.map(\.id)).count == book.bookmarks.count,
                   Set((book.chapters ?? []).map(\.id)).count == (book.chapters ?? []).count,
                   (book.chapters ?? []).allSatisfy({ $0.pageCount > 0 && (0..<$0.pageCount).contains($0.lastPage) }),
-                  book.bookmarks.allSatisfy({ (0..<($0.pageCount ?? book.pageCount)).contains($0.page) }) else { throw SyncError.invalidData }
+                  book.bookmarks.allSatisfy({ $0.page >= 0 && $0.page < ($0.pageCount ?? book.pageCount) }) else { throw SyncError.invalidData }
         }
         guard state.deleted.keys.allSatisfy(validID) else { throw SyncError.invalidData }
         let categories = state.categories ?? []

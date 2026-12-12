@@ -129,6 +129,57 @@ final class HubFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["验证状态检查通过"].waitForExistence(timeout: 20), app.debugDescription)
     }
 
+    func testWebtoonToPagerKeepsScrolledPage() throws {
+        for mode in ["从左向右", "从右向左", "从上到下（翻页）"] {
+            let app = launchReaderFixture()
+            defer { app.terminate() }
+            let page = app.staticTexts["readerPage"]
+            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            XCTAssertTrue(app.images["第 1 页"].firstMatch.waitForExistence(timeout: 5))
+            // Drag without momentum. A slider jump would also update the pager
+            // and hide the regression that only occurs after natural scrolling.
+            for _ in 0..<24 {
+                if page.label == "5 / 6" { break }
+                bottom.press(forDuration: 0.05, thenDragTo: top, withVelocity: .default, thenHoldForDuration: 0.3)
+            }
+            XCTAssertEqual(page.label, "5 / 6", mode)
+            app.buttons["readerToolbar.readingMode"].tap()
+            if !app.buttons[mode].exists && app.buttons["本书阅读方式"].exists { app.buttons["本书阅读方式"].tap() }
+            app.buttons[mode].tap()
+
+            // The fifth fixture page is blue. Check the actual pager image,
+            // since the counter alone can still say 5 while showing page 1.
+            let fifth = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard !app.buttons["readerToolbar.autoScroll"].exists, page.label == "5 / 6",
+                      let image = app.screenshot().image.cgImage,
+                      let sample = image.cropping(to: CGRect(x: image.width / 2, y: image.height * 3 / 5, width: 1, height: 1)) else { return false }
+                var pixel = [UInt8](repeating: 0, count: 4)
+                pixel.withUnsafeMutableBytes { buffer in
+                    let context = CGContext(data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                    context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                }
+                return pixel[2] > 165 && pixel[0] < 125 && pixel[1] < 125
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [fifth], timeout: 5), .completed, mode)
+            let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+            let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+            switch mode {
+            case "从左向右": right.press(forDuration: 0.05, thenDragTo: left)
+            case "从右向左": left.press(forDuration: 0.05, thenDragTo: right)
+            default:
+                // Match the 60% drag used for both horizontal directions. A
+                // short, slow strip drag can snap back in UIPageViewController.
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+            let sixth = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "6 / 6"), object: page)
+            XCTAssertEqual(XCTWaiter.wait(for: [sixth], timeout: 5), .completed, mode)
+        }
+    }
+
     func testPagedChapterBoundaryKeepsVisiblePageAndProgressTogether() throws {
         let app = launchSearchFixture("-YokaiReaderChapterCheck")
         defer { app.terminate() }
