@@ -15,6 +15,22 @@
     "url": "https://github.com/Suwayomi/Suwayomi-Server/releases/download/v2.4.2366/Suwayomi-Server-v2.4.2366.jar",
     "sha256": "af9feb20af9d7ebe9e30769e6c6ebc7fc7ab1c447388d42e0280b1da5fe07bfd"
   },
+  "kotlin-compiler-2.4.10.zip": {
+    "url": "https://github.com/JetBrains/kotlin/releases/download/v2.4.10/kotlin-compiler-2.4.10.zip",
+    "sha256": "473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d"
+  },
+  "SManga.kt": {
+    "url": "https://raw.githubusercontent.com/keiyoushi/extensions-source/b7e8d357b1ede708f592bac9c6256c49302af900/stub/src/main/java/eu/kanade/tachiyomi/source/model/SManga.kt",
+    "sha256": "05760f4a733eb8c00cfa76c1060e8c29b3898e3d9d6aa900c5adc4ac9605277f"
+  },
+  "SChapter.kt": {
+    "url": "https://raw.githubusercontent.com/keiyoushi/extensions-source/b7e8d357b1ede708f592bac9c6256c49302af900/stub/src/main/java/eu/kanade/tachiyomi/source/model/SChapter.kt",
+    "sha256": "23444c5284a070b813589d975b8ce892a064a0bbcc14a37ee6847ba49a9814e5"
+  },
+  "license-models.txt": {
+    "url": "https://raw.githubusercontent.com/keiyoushi/extensions-source/b7e8d357b1ede708f592bac9c6256c49302af900/LICENSE",
+    "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+  },
   "openjdk23.tar.gz": {
     "url": "https://download.java.net/java/GA/jdk23.0.2/6da2a6609d6e406f85c491fcb119101b/7/GPL/openjdk-23.0.2_macos-aarch64_bin.tar.gz",
     "sha256": "bff699bb27455c2bb51d6e8f2467b77a4833388412aa2d95ec1970ddfb0e7b6c"

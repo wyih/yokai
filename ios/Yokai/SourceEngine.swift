@@ -96,13 +96,6 @@ struct ExtensionRepository: Codable, Identifiable {
     let url: String
     let catalogURL: String
 }
-struct RepositoryExtension: Identifiable {
-    var id: String { package }
-    let package, name, version, versionCode: String
-    let download: URL
-    let repository: String
-}
-
 @MainActor
 final class ExtensionStore: ObservableObject {
     @Published private(set) var installed: [InstalledExtension] = []
@@ -186,23 +179,29 @@ final class ExtensionStore: ObservableObject {
         if defaults.bool(forKey: "extensions.autoInstall") { for update in updates { await self.update(update) } }
     }
 
-    func importExtension(_ input: URL, repository: String? = nil, catalog: RepositoryExtension? = nil) async {
+    func importExtension(_ input: URL) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         let accessed = input.startAccessingSecurityScopedResource()
         defer { if accessed { input.stopAccessingSecurityScopedResource() } }
+        do { try await install(input, catalog: nil) }
+        catch { message = error.localizedDescription }
+    }
+
+    private func install(_ input: URL, catalog: RepositoryExtension?) async throws {
         let temporary = root.appendingPathComponent(UUID().uuidString + ".jar")
         do {
             let info = try await SourceEngine.call("inspect", ["input": input.path, "output": temporary.path], as: ArtifactInfo.self)
             guard info.package.range(of: "^[A-Za-z0-9_.]+$", options: .regularExpression) != nil,
-                  catalog == nil || info.package == catalog?.package else { throw SourceError.message("下载的插件与仓库信息不匹配。") }
+                  catalog?.matches(package: info.package, version: info.version, versionCode: info.versionCode) != false
+            else { throw SourceError.message("插件包名或版本与仓库不匹配，已保留原有插件。") }
             let _: Bool = try await SourceEngine.call("validateArtifact", ["dataPath": root.path, "path": temporary.path, "className": info.className], as: Bool.self)
             let old = installed
             let previous = old.first { $0.package == info.package }
             let record = InstalledExtension(package: info.package, className: info.className,
                 version: catalog?.version ?? info.version, versionCode: catalog?.versionCode ?? info.versionCode,
-                file: temporary.lastPathComponent, repository: repository ?? previous?.repository)
+                file: temporary.lastPathComponent, repository: catalog?.repository ?? previous?.repository)
             let candidate = old.filter { $0.package != info.package } + [record]
             do {
                 try await load(candidate)
@@ -215,7 +214,7 @@ final class ExtensionStore: ObservableObject {
             if let previous { try? FileManager.default.removeItem(at: root.appendingPathComponent(previous.file)) }
             updates.removeAll { $0.package == info.package }
             message = "已安装 \(catalog?.name ?? info.package) \(record.version)。"
-        } catch { try? FileManager.default.removeItem(at: temporary); message = error.localizedDescription }
+        } catch { try? FileManager.default.removeItem(at: temporary); throw error }
     }
 
     func checkUpdates() async {
@@ -227,20 +226,10 @@ final class ExtensionStore: ObservableObject {
             do {
                 let (url, entries) = try await repositoryEntries(repository)
                 for entry in entries {
-                    guard let package = (entry["packageName"] ?? entry["pkg"]) as? String else { continue }
-                    let version = (entry["versionName"] ?? entry["version"]) as? String ?? ""
-                    let code = String(describing: entry["versionCode"] ?? entry["code"] ?? "0")
-                    let resources = entry["resources"] as? [String: Any]
-                    let address: URL?
-                    if let raw = (resources?["jarUrl"] ?? resources?["apkUrl"]) as? String { address = URL(string: raw) }
-                    else if let apk = entry["apk"] as? String { address = url.deletingLastPathComponent().appendingPathComponent("apk").appendingPathComponent(apk) }
-                    else { address = nil }
-                    guard let address, address.scheme == "https" else { continue }
-                    let item = RepositoryExtension(package: package, name: entry["name"] as? String ?? package,
-                        version: version, versionCode: code, download: address, repository: repository.id)
+                    guard let item = RepositoryExtension(entry: entry, index: url, repository: repository.id) else { continue }
                     all.append(item)
-                    if let old = installed.first(where: { $0.package == package && $0.repository == repository.id }),
-                       (Int(code) ?? 0) > (Int(old.versionCode) ?? 0) { available.append(item) }
+                    if let old = installed.first(where: { $0.package == item.package && $0.repository == repository.id }),
+                       (Int(item.versionCode) ?? 0) > (Int(old.versionCode) ?? 0) { available.append(item) }
                 }
             } catch { failures.append(repository.name + "：" + error.localizedDescription) }
         }
@@ -275,14 +264,17 @@ final class ExtensionStore: ObservableObject {
     func update(_ item: RepositoryExtension) async {
         guard !busy else { return }
         busy = true
-        let input = root.appendingPathComponent(UUID().uuidString).appendingPathExtension(item.download.pathExtension)
+        defer { busy = false }
         do {
-            let (data, response) = try await URLSession.shared.data(from: item.download)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SourceError.message("插件下载失败，原有版本保留。") }
-            try data.write(to: input, options: .atomic)
-            busy = false
-            await importExtension(input, repository: item.repository, catalog: item)
-        } catch { busy = false; message = error.localizedDescription }
-        try? FileManager.default.removeItem(at: input)
+            try await item.installFirstAvailable { download in
+                let (data, response) = try await URLSession.shared.data(from: download.url)
+                guard (response as? HTTPURLResponse)?.statusCode == 200, response.url?.scheme == "https"
+                else { throw SourceError.message("插件下载失败，原有版本保留。") }
+                let input = root.appendingPathComponent(UUID().uuidString).appendingPathExtension(download.format)
+                defer { try? FileManager.default.removeItem(at: input) }
+                try data.write(to: input, options: .atomic)
+                try await install(input, catalog: item)
+            }
+        } catch { message = error.localizedDescription }
     }
 }

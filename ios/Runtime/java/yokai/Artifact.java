@@ -33,8 +33,9 @@ public final class Artifact {
         for(DexClassNode cls:dex.clzs)for(DexMethodNode method:cls.methods==null?java.util.List.<DexMethodNode>of():cls.methods) {
             if(method.codeNode==null)continue;
             var stmts=method.codeNode.stmts;
-            if(stmts.stream().noneMatch(s->s instanceof TypeStmtNode t&&t.op==Op.NEW_INSTANCE&&classes.containsKey(t.type)))continue;
-            var allocations=constructorAllocations(method.codeNode);
+            boolean init=method.method.getName().equals("<init>")&&classes.containsKey(cls.superClass);
+            if(!init&&stmts.stream().noneMatch(s->s instanceof TypeStmtNode t&&t.op==Op.NEW_INSTANCE&&classes.containsKey(t.type)))continue;
+            var allocations=constructorAllocations(method,init?cls.superClass:null);
             for(int i=0;i<stmts.size();i++) {
                 if(!(stmts.get(i) instanceof MethodStmtNode call))continue;
                 TypeStmtNode allocation=allocations.get(call);
@@ -48,7 +49,7 @@ public final class Artifact {
         for(var entry:constructors.entrySet()) {
             Method signature=entry.getKey();DexClassNode cls=entry.getValue();
             var method=cls.visitMethod(ACC_PUBLIC|ACC_CONSTRUCTOR,signature);
-            int registers=1;for(String type:signature.getParameterTypes())registers+=type.equals("J")||type.equals("D")?2:1;
+            int registers=constructorRegisters(signature);
             int[] args=new int[registers];for(int i=0;i<registers;i++)args[i]=i;
             var code=method.visitCode();code.visitRegister(registers);
             code.visitMethodStmt(Op.INVOKE_DIRECT_RANGE,args,new Method(cls.superClass,"<init>",signature.getParameterTypes(),"V"));
@@ -100,13 +101,29 @@ public final class Artifact {
             call.method.getName().equals("<init>")&&call.args.length>0;
     }
 
-    private static java.util.Map<MethodStmtNode,TypeStmtNode> constructorAllocations(DexCodeNode code) {
+    private static int constructorRegisters(Method method) {
+        int registers=1; // receiver, then arguments (wide values use two DEX registers)
+        for(String type:method.getParameterTypes())registers+=type.equals("J")||type.equals("D")?2:1;
+        return registers;
+    }
+
+    private static java.util.Map<MethodStmtNode,TypeStmtNode> constructorAllocations(DexMethodNode method,String directSuper) {
+        DexCodeNode code=method.codeNode;
         var stmts=code.stmts;
         java.util.Map<DexLabel,Integer> labels=new java.util.HashMap<>();
         for(int i=0;i<stmts.size();i++)if(stmts.get(i) instanceof DexLabelStmtNode label)labels.put(label.label,i);
         java.util.List<DvmFrame<TypeStmtNode>> frames=new java.util.ArrayList<>(java.util.Collections.nCopies(stmts.size(),null));
         java.util.ArrayDeque<Integer> pending=new java.util.ArrayDeque<>();
         frames.set(0,new DvmFrame<>(code.totalRegister));pending.add(0);
+        // R8 also inlines super() inside a constructor, where no NEW_INSTANCE
+        // exists. Track uninitialized this through the same aliases and merges.
+        // The JVM requires a call to this() or the immediate superclass here.
+        TypeStmtNode receiver=null;
+        if(directSuper!=null) {
+            int register=code.totalRegister-constructorRegisters(method.method);
+            receiver=new TypeStmtNode(Op.NEW_INSTANCE,register,0,directSuper);
+            frames.get(0).setReg(register,receiver);
+        }
         DvmInterpreter<TypeStmtNode> interpreter=new DvmInterpreter<>() {
             public TypeStmtNode newOperation(DexStmtNode s){return s.op==Op.NEW_INSTANCE?(TypeStmtNode)s:null;}
             public TypeStmtNode copyOperation(DexStmtNode s,TypeStmtNode v){return v;}
@@ -135,7 +152,8 @@ public final class Artifact {
         java.util.Map<MethodStmtNode,TypeStmtNode> result=new java.util.HashMap<>();
         for(int i=0;i<stmts.size();i++)if(frames.get(i)!=null&&constructor(stmts.get(i))) {
             MethodStmtNode call=(MethodStmtNode)stmts.get(i);TypeStmtNode allocation=frames.get(i).getReg(call.args[0]);
-            if(allocation!=null)result.put(call,allocation);
+            if(allocation!=null && !(allocation==receiver && call.method.getOwner().equals(method.method.getOwner())))
+                result.put(call,allocation);
         }
         return result;
     }

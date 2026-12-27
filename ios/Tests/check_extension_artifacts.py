@@ -19,7 +19,11 @@ if not writer.exists():
     writer = RUNTIME / 'jdk-23.0.2.jdk/Contents/Home'
 image = subprocess.check_output([str(writer / 'bin/jimage'), 'list', str(RUNTIME / 'lib/lib/modules')], text=True)
 assert 'Module: jdk.zipfs' in image, 'The mobile runtime is missing the APK converter filesystem provider'
-with zipfile.ZipFile(RUNTIME / 'compat.jar') as archive:
+assert 'Module: jdk.charsets' in image, 'The mobile runtime is missing extended source encodings'
+with zipfile.ZipFile(RUNTIME / 'compat.jar') as archive, zipfile.ZipFile(RUNTIME / 'model-api.jar') as api:
+    model_types = {name for name in api.namelist() if '$' in name and name.endswith('.class')
+                   and not name.endswith(('$DefaultImpls.class', '$Companion.class'))}
+    assert model_types and model_types <= set(archive.namelist()), model_types - set(archive.namelist())
     for name in archive.namelist():
         if name.endswith('.class'):
             assert struct.unpack('>H', archive.read(name)[6:8])[0] >= 50, name + ' needs the unavailable legacy verifier'
@@ -35,6 +39,8 @@ import java.nio.file.*;
 import org.json.*;
 import yokai.Engine;
 import yokai.Artifact;
+import eu.kanade.tachiyomi.source.model.SChapter;
+import eu.kanade.tachiyomi.source.model.SManga;
 import com.googlecode.d2j.*;
 import com.googlecode.d2j.reader.Op;
 import com.googlecode.d2j.dex.writer.DexFileWriter;
@@ -46,6 +52,26 @@ public class ArtifactCheck {
  }
  public static void main(String[] args)throws Exception {
   Path runtime=Path.of(args[0]), output=Path.of(args[1]);
+  // Same protobuf feed, with a dual-format release followed by an APK-only one.
+  Path index=output.resolve("index.pb");
+  Files.write(index,java.util.Base64.getDecoder().decode("qgZLCi8aLQoUaHR0cHM6Ly9leC5vcmcveC5hcGuqHxRodHRwczovL2V4Lm9yZy94LmphcgoYGhYKFGh0dHBzOi8vZXgub3JnL3guYXBr"));
+  JSONArray releases=new JSONArray(yokai.RepositoryIndex.read(index.toString()));
+  JSONObject both=releases.getJSONObject(0).getJSONObject("resources");
+  JSONObject apkOnly=releases.getJSONObject(1).getJSONObject("resources");
+  if(!both.getString("jarUrl").equals("https://ex.org/x.jar")||!both.getString("apkUrl").equals("https://ex.org/x.apk")
+     ||apkOnly.has("jarUrl")||!apkOnly.getString("apkUrl").equals(both.getString("apkUrl")))throw new AssertionError(releases);
+  if(!new String(new byte[]{(byte)0xd6,(byte)0xd0},"GBK").equals("中"))throw new AssertionError("Missing GBK");
+  // The model types are real even though optional getters are not advertised.
+  var unlock=new kotlin.time.Instant(123,0);
+  SChapter.ContentAccess access=new SChapter.ContentAccess.Scheduled(unlock);
+  if(!((SChapter.ContentAccess.Scheduled)access).getUnlockAt().equals(unlock)
+     ||SManga.ReadingMode.valueOf("LongStrip")!=SManga.ReadingMode.LongStrip||SManga.ReadingMode.class.getDeclaringClass()!=SManga.class
+     ||SChapter.ContentAccess.class.getDeclaringClass()!=SChapter.class)throw new AssertionError("Broken nested model metadata");
+  SManga manga=SManga.Companion.create();manga.setGenre("a, b");
+  SChapter chapter=SChapter.Companion.create();chapter.setName("🔒 1");
+  if(!manga.getGenres().equals(java.util.List.of("a","b"))||!chapter.getName().equals("🔒 1"))
+    throw new AssertionError("Compile-time stubs replaced the host factories");
+  System.out.println("Nested model types, original factories and GBK verified.");
   DexFileWriter dex=new DexFileWriter();
   var base=dex.visit(DexConstants.ACC_PUBLIC,"Lfixture/Base;","Ljava/lang/Object;",null);
   var value=base.visitMethod(DexConstants.ACC_PUBLIC,new Method("Lfixture/Base;","value",new String[0],"I"));
@@ -54,6 +80,15 @@ public class ArtifactCheck {
   dex.visit(DexConstants.ACC_PUBLIC,"Lfixture/Other;","Lfixture/Base;",null).visitEnd();
   dex.visit(DexConstants.ACC_PUBLIC|DexConstants.ACC_ENUM,"Lfixture/Kind;","Ljava/lang/Enum;",null).visitEnd();
   dex.visit(DexConstants.ACC_PUBLIC,"Lfixture/Choice;","Leu/kanade/tachiyomi/source/model/Filter$Select;",null).visitEnd();
+  // No new-instance here. R8 has inlined the intermediate superclass constructor,
+  // leaving an alias of this ahead of two wide parameter registers.
+  dex.visit(DexConstants.ACC_PUBLIC|DexConstants.ACC_ABSTRACT,"Lfixture/Middle;","Ljava/lang/Object;",null).visitEnd();
+  var leaf=dex.visit(DexConstants.ACC_PUBLIC,"Lfixture/Leaf;","Lfixture/Middle;",null);
+  var init=leaf.visitMethod(DexConstants.ACC_PUBLIC|DexConstants.ACC_CONSTRUCTOR,new Method("Lfixture/Leaf;","<init>",new String[]{"J","D"},"V"));
+  var ctor=init.visitCode();ctor.visitRegister(6);
+  ctor.visitStmt2R(Op.MOVE_OBJECT,0,1);
+  ctor.visitMethodStmt(Op.INVOKE_DIRECT,new int[]{0},new Method("Ljava/lang/Object;","<init>",new String[0],"V"));
+  ctor.visitStmt0R(Op.RETURN_VOID);ctor.visitEnd();init.visitEnd();leaf.visitEnd();
   var factory=dex.visit(DexConstants.ACC_PUBLIC,"Lfixture/Factory;","Ljava/lang/Object;",null);
   var method=factory.visitMethod(DexConstants.ACC_PUBLIC|DexConstants.ACC_STATIC,new Method("Lfixture/Factory;","create",new String[0],"Lfixture/Marker;"));
   var code=method.visitCode();code.visitRegister(1);
@@ -94,6 +129,8 @@ public class ArtifactCheck {
   Files.deleteIfExists(converted);
   Artifact.convert(inlined.toString(),converted.toString());
   try(var loader=new java.net.URLClassLoader(new java.net.URL[]{converted.toUri().toURL()})){
+   var leafObject=Class.forName("fixture.Leaf",true,loader).getConstructor(long.class,double.class).newInstance(1L,2.0);
+   if(!leafObject.getClass().getSuperclass().getName().equals("fixture.Middle"))throw new AssertionError("Inlined super() changed hierarchy");
    Object marker=Class.forName("fixture.Factory",true,loader).getMethod("create").invoke(null);
    if(!marker.getClass().getName().equals("fixture.Marker"))throw new AssertionError("Inlined constructor changed the allocated class");
    Enum<?> kind=(Enum<?>)Class.forName("fixture.Factory",true,loader).getMethod("kind").invoke(null);
@@ -146,7 +183,7 @@ public class ArtifactCheck {
 }''')
 subprocess.run([str(JAVA.with_name('javac')), '--release', '17', '-cp', CP, '-d', str(BUILD),
                 str(BUILD / 'NativeServices.java'), str(BUILD / 'ArtifactCheck.java')], check=True)
-subprocess.run([str(JAVA), '-Xverify:all', '--limit-modules', 'java.base,java.logging,java.xml,jdk.unsupported,jdk.zipfs',
+subprocess.run([str(JAVA), '-Xverify:all', '--limit-modules', 'java.base,java.logging,java.xml,jdk.unsupported,jdk.zipfs,jdk.charsets',
                 '-cp', CP, 'ArtifactCheck', str(RUNTIME), str(BUILD), *sys.argv[1:]], check=True)
 for name in ['inlined', 'copymanga', 'hotmangas', 'vomic', *[Path(path).name for path in sys.argv[1:]]]:
     with zipfile.ZipFile(BUILD / (name + '.jar')) as archive:

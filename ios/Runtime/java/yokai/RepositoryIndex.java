@@ -25,7 +25,11 @@ public final class RepositoryIndex {
                     .put("versionCode",extension.integer(5,0)).put("versionName",extension.text(6,""));
                 for(byte[] resource:extension.messages(3)) {
                     AndroidBackup.Message resources=new AndroidBackup.Message(resource);
-                    item.put("resources",new JSONObject().put("apkUrl",resources.text(1,""))).put("icon",resources.text(2,""));
+                    JSONObject links=new JSONObject().put("apkUrl",resources.text(1,""));
+                    // Keiyoushi's optional JAR URL is field 501 of Resources.
+                    String jar=resources.text(501,"");
+                    if(!jar.isBlank())links.put("jarUrl",jar);
+                    item.put("resources",links).put("icon",resources.text(2,""));
                 }
                 entries.put(item);
             }

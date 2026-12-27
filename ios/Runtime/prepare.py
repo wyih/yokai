@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 
@@ -103,9 +104,23 @@ with zipfile.ZipFile(download('suwayomi.jar')) as archive:
         if not item.is_dir() and not item.filename.endswith('.class') and any(part.lower().startswith(('license','notice','copying')) for part in Path(item.filename).parts):
             (notices/f'{index}-{item.filename.replace("/", "_")}').write_bytes(archive.read(item))
 
+# Compile the upstream models separately. Only their nested value types are
+# imported, never the stub factories or unsupported host feature declarations.
+with tempfile.TemporaryDirectory(dir=BUILD) as kotlin:
+    with zipfile.ZipFile(download('kotlin-compiler-2.4.10.zip')) as compiler:
+        for name in compiler.namelist():
+            if name.startswith('kotlinc/lib/') and name.endswith('.jar'):
+                compiler.extract(name, kotlin)
+    run(JDK/'bin/java', '-cp', Path(kotlin)/'kotlinc/lib/*',
+        'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect',
+        '-jvm-target', '1.8', '-classpath', BUILD/'compat.jar', '-d', BUILD/'model-api.jar',
+        download('SManga.kt'), download('SChapter.kt'))
+shutil.copy2(download('license-models.txt'), notices/'LICENSE-Keiyoushi-models.txt')
+
 # The mobile static VM omits libverify, used by pre-Java-6 dependency classes.
 run(JDK/'bin/javac', '--release', '17', '-cp', BUILD/'compat.jar', '-d', BUILD, SOURCE/'ModernizeBytecode.java')
-run(JDK/'bin/java', '-cp', str(BUILD)+':'+str(BUILD/'compat.jar'), 'ModernizeBytecode', BUILD/'compat.jar', BUILD/'compat-modern.jar')
+run(JDK/'bin/java', '-cp', str(BUILD)+':'+str(BUILD/'compat.jar'), 'ModernizeBytecode',
+    BUILD/'compat.jar', BUILD/'compat-modern.jar', BUILD/'model-api.jar')
 (BUILD/'compat-modern.jar').replace(BUILD/'compat.jar')
 
 classes = BUILD/'engine-classes'
