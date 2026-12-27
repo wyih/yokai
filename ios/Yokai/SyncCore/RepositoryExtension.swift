@@ -1,5 +1,34 @@
 import Foundation
 
+struct InstalledExtension: Codable, Identifiable, Equatable {
+    static let bundledRepository = "bundle://extensions"
+    var id: String { package }
+    let package: String
+    var className: String
+    var version: String
+    var versionCode: String
+    var file: String
+    var repository: String?
+
+    // Legacy built-ins kept their original filenames. Imports have UUID filenames.
+    // A remote extension can share the package and version but have different source IDs.
+    func resolvingBundle(in manifest: [InstalledExtension]) -> Self {
+        guard repository == nil, let original = manifest.first(where: {
+            $0.repository == Self.bundledRepository && $0.package == package &&
+            $0.file == file && $0.className == className
+        }) else { return self }
+        var result = self
+        result.repository = Self.bundledRepository
+        if original.version == version { result.versionCode = original.versionCode }
+        return result
+    }
+
+    func release(in catalog: [RepositoryExtension]) -> RepositoryExtension? {
+        catalog.filter { $0.package == package && $0.repository == repository }
+            .max { (Int($0.versionCode) ?? 0) < (Int($1.versionCode) ?? 0) }
+    }
+}
+
 struct RepositoryExtension: Identifiable {
     struct Download {
         let url: URL
@@ -9,6 +38,17 @@ struct RepositoryExtension: Identifiable {
     var id: String { package }
     let package, name, version, versionCode, repository: String
     let downloads: [Download]
+
+    init?(bundled item: InstalledExtension, name: String, directory: URL) {
+        guard item.repository == InstalledExtension.bundledRepository, directory.isFileURL,
+              (item.file as NSString).lastPathComponent == item.file, item.file.hasSuffix(".jar") else { return nil }
+        package = item.package
+        self.name = name
+        version = item.version
+        versionCode = item.versionCode
+        repository = InstalledExtension.bundledRepository
+        downloads = [Download(url: directory.appendingPathComponent(item.file), format: "jar")]
+    }
 
     init?(entry: [String: Any], index: URL, repository: String) {
         guard let package = (entry["packageName"] ?? entry["pkg"]) as? String else { return nil }
@@ -42,6 +82,15 @@ struct RepositoryExtension: Identifiable {
         return self.version.isEmpty || self.version == version
     }
 
+    static func catalog(_ data: Data, index: URL, repository: String) throws -> [Self] {
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        let list = (parsed as? [String: Any])?["extensionList"] as? [String: Any]
+        let entries = (parsed as? [[String: Any]]) ?? (list?["extensions"] as? [[String: Any]]) ?? []
+        let items = entries.compactMap { Self(entry: $0, index: index, repository: repository) }
+        guard !items.isEmpty else { throw URLError(.cannotParseResponse) }
+        return items
+    }
+
     @MainActor
     func installFirstAvailable(_ install: (Download) async throws -> Void) async throws {
         for (i, download) in downloads.enumerated() {
@@ -50,7 +99,7 @@ struct RepositoryExtension: Identifiable {
                 try await install(download)
                 return
             } catch {
-                if i == downloads.count - 1 || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                if i == downloads.count - 1 || RepositoryTransport.cancelled(error) {
                     throw error
                 }
             }

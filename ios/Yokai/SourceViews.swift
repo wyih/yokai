@@ -78,7 +78,7 @@ struct SourcesView: View {
                         }
                         Button("导入 APK / JAR 插件", systemImage: "plus") { importing = true }.disabled(extensions.busy)
                         Button("检查插件更新", systemImage: "arrow.triangle.2.circlepath") { Task { await extensions.checkUpdates() } }.disabled(extensions.busy)
-                        NavigationLink("从仓库安装插件") { ExtensionCatalogView() }
+                        NavigationLink("从仓库安装插件") { ExtensionCatalogView() }.disabled(extensions.busy)
                         ForEach(extensions.updates) { item in Button("更新 \(item.name) 至 \(item.version)") { Task { await extensions.update(item) } }.disabled(extensions.busy) }
                         if let message = extensions.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
                     }
@@ -130,6 +130,7 @@ private struct ExtensionDetailsView: View {
         List {
             Section("插件信息") {
                 LabeledContent("版本", value: item.version)
+                LabeledContent("更新来源", value: extensions.repositoryName(for: item))
                 LabeledContent("包名", value: item.package)
             }
             ForEach(sources) { source in
@@ -680,6 +681,9 @@ struct ExtensionCatalogView: View {
             if let message = extensions.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             ForEach(extensions.repositories) { repository in
                 Section(repository.name) {
+                    if let error = extensions.catalogErrors[repository.id] {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                    }
                     ForEach(extensions.catalog.filter { $0.repository == repository.id && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.package.localizedCaseInsensitiveContains(query)) }) { item in
                         HStack {
                             VStack(alignment: .leading) { Text(item.name); Text(item.version).font(.caption).foregroundStyle(.secondary) }
@@ -693,7 +697,7 @@ struct ExtensionCatalogView: View {
         }
         .navigationTitle("仓库插件")
         .searchable(text: $query, prompt: "名称或插件包名")
-        .task { if extensions.catalog.isEmpty { await extensions.checkUpdates() } }
-        .toolbar { Button("刷新", systemImage: "arrow.clockwise") { Task { await extensions.checkUpdates() } }.disabled(extensions.busy) }
+        .task { await extensions.loadCatalog() }
+        .toolbar { Button("刷新", systemImage: "arrow.clockwise") { Task { await extensions.loadCatalog() } }.disabled(extensions.busy) }
     }
 }

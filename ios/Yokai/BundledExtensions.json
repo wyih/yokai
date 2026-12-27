@@ -43,8 +43,9 @@
     "package": "eu.kanade.tachiyomi.extension.zh.huakacomic",
     "className": "keiyoushi.source.Generated",
     "version": "1.6.2",
-    "versionCode": "2",
-    "file": "huakacomic.jar"
+    "versionCode": "106002",
+    "file": "huakacomic.jar",
+    "repository": "bundle://extensions"
   },
   {
     "package": "eu.kanade.tachiyomi.extension.zh.copymanga",

@@ -79,23 +79,8 @@ struct SourceResults: Decodable { let manga: [SourceManga]; let hasNext: Bool }
 struct SourceDetails: Codable, Equatable { let manga: SourceManga; let chapters: [SourceChapter] }
 struct SourceWebInfo: Decodable { let url: String; let headers: [String: String] }
 
-struct InstalledExtension: Codable, Identifiable {
-    var id: String { package }
-    let package: String
-    var className: String
-    var version: String
-    var versionCode: String
-    var file: String
-    var repository: String?
-}
 private struct ArtifactInfo: Decodable { let package, className, version, versionCode: String }
 
-struct ExtensionRepository: Codable, Identifiable {
-    var id: String { url }
-    let name: String
-    let url: String
-    let catalogURL: String
-}
 @MainActor
 final class ExtensionStore: ObservableObject {
     @Published private(set) var installed: [InstalledExtension] = []
@@ -104,15 +89,24 @@ final class ExtensionStore: ObservableObject {
     @Published var message: String?
     @Published private(set) var updates: [RepositoryExtension] = []
     @Published private(set) var catalog: [RepositoryExtension] = []
+    @Published private(set) var catalogErrors: [String: String] = [:]
     @Published private(set) var repositories: [ExtensionRepository]
     let root: URL
     private let metadata: URL
     private var started = false
+    private var bundled: [InstalledExtension] = []
+    private let bundleDirectory = Bundle.main.resourceURL!.appendingPathComponent("Extensions", isDirectory: true)
 
     init() {
         let data = try? Data(contentsOf: Bundle.main.url(forResource: "ExtensionRepositories", withExtension: "json")!)
         let saved = YokaiStorage.defaults.data(forKey: "extension.repositories")
-        repositories = (saved ?? data).flatMap { try? JSONDecoder().decode([ExtensionRepository].self, from: $0) } ?? []
+        let defaults = data.flatMap { try? JSONDecoder().decode([ExtensionRepository].self, from: $0) } ?? []
+        let configured = saved.flatMap { try? JSONDecoder().decode([ExtensionRepository].self, from: $0) } ?? defaults
+        repositories = configured.map { repo in
+            var repo = repo
+            repo.mirrorURL = defaults.first { $0.id == repo.id && $0.catalogURL == repo.catalogURL }?.mirrorURL
+            return repo
+        }
         root = YokaiStorage.support.appendingPathComponent("Extensions", isDirectory: true)
         metadata = root.appendingPathComponent("installed.json")
     }
@@ -124,12 +118,16 @@ final class ExtensionStore: ObservableObject {
         defer { busy = false }
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let manifest = Bundle.main.url(forResource: "BundledExtensions", withExtension: "json")!
+            bundled = try JSONDecoder().decode([InstalledExtension].self, from: Data(contentsOf: manifest))
             if FileManager.default.fileExists(atPath: metadata.path) {
-                installed = try JSONDecoder().decode([InstalledExtension].self, from: Data(contentsOf: metadata))
+                let records = try JSONDecoder().decode([InstalledExtension].self, from: Data(contentsOf: metadata))
+                installed = records.map { $0.resolvingBundle(in: bundled) }
+                if installed != records { try save() }
             } else {
-                installed = try JSONDecoder().decode([InstalledExtension].self, from: Data(contentsOf: Bundle.main.url(forResource: "BundledExtensions", withExtension: "json")!))
+                installed = bundled
                 for item in installed {
-                    let source = Bundle.main.resourceURL!.appendingPathComponent("Extensions/\(item.file)")
+                    let source = bundleDirectory.appendingPathComponent(item.file)
                     let target = root.appendingPathComponent(item.file)
                     if !FileManager.default.fileExists(atPath: target.path) { try FileManager.default.copyItem(at: source, to: target) }
                 }
@@ -199,12 +197,17 @@ final class ExtensionStore: ObservableObject {
             let _: Bool = try await SourceEngine.call("validateArtifact", ["dataPath": root.path, "path": temporary.path, "className": info.className], as: Bool.self)
             let old = installed
             let previous = old.first { $0.package == info.package }
+            let inherited = previous?.repository == InstalledExtension.bundledRepository ? nil : previous?.repository
             let record = InstalledExtension(package: info.package, className: info.className,
                 version: catalog?.version ?? info.version, versionCode: catalog?.versionCode ?? info.versionCode,
-                file: temporary.lastPathComponent, repository: catalog?.repository ?? previous?.repository)
+                file: temporary.lastPathComponent, repository: catalog?.repository ?? inherited)
             let candidate = old.filter { $0.package != info.package } + [record]
+            let originalIDs = sourceIDs(for: info.package)
             do {
                 try await load(candidate)
+                if catalog != nil, !originalIDs.isSubset(of: sourceIDs(for: info.package)) {
+                    throw SourceError.message("更新会改变原图源的 ID，已保留原有插件。")
+                }
                 try JSONEncoder().encode(candidate).write(to: metadata, options: .atomic)
                 installed = candidate
             } catch {
@@ -217,48 +220,91 @@ final class ExtensionStore: ObservableObject {
         } catch { try? FileManager.default.removeItem(at: temporary); throw error }
     }
 
+    private func sourceIDs(for package: String) -> Set<String> {
+        Set(sources.filter { $0.package == package && $0.error == nil }.compactMap(\.sourceID))
+    }
+
+    private func pluginName(_ item: InstalledExtension) -> String {
+        sources.first { $0.package == item.package }?.name ?? item.package.components(separatedBy: ".").last ?? item.package
+    }
+
+    func repositoryName(for item: InstalledExtension) -> String {
+        if item.repository == InstalledExtension.bundledRepository { return "随应用更新" }
+        if let owner = item.repository { return repositories.first { $0.id == owner }?.name ?? "仓库已移除" }
+        return "手动导入"
+    }
+
+    private func fetchCatalog(_ selection: [ExtensionRepository]) async -> Bool {
+        var all: [RepositoryExtension] = [], errors: [String: String] = [:]
+        for repository in selection {
+            do {
+                all += try await repositoryEntries(repository)
+            } catch {
+                if RepositoryTransport.cancelled(error) { return false }
+                errors[repository.id] = error.localizedDescription
+            }
+        }
+        catalog = all
+        catalogErrors = errors
+        return true
+    }
+
+    func loadCatalog() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        message = nil
+        _ = await fetchCatalog(repositories)
+    }
+
     func checkUpdates() async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        var available: [RepositoryExtension] = [], all: [RepositoryExtension] = [], failures: [String] = []
-        for repository in repositories {
-            do {
-                let (url, entries) = try await repositoryEntries(repository)
-                for entry in entries {
-                    guard let item = RepositoryExtension(entry: entry, index: url, repository: repository.id) else { continue }
-                    all.append(item)
-                    if let old = installed.first(where: { $0.package == item.package && $0.repository == repository.id }),
-                       (Int(item.versionCode) ?? 0) > (Int(old.versionCode) ?? 0) { available.append(item) }
-                }
-            } catch { failures.append(repository.name + "：" + error.localizedDescription) }
+        let owners = Set(installed.compactMap(\.repository))
+        let selection = repositories.filter { owners.contains($0.id) }
+        guard await fetchCatalog(selection) else { return }
+        let releases = catalog + bundled.compactMap {
+            RepositoryExtension(bundled: $0, name: pluginName($0), directory: bundleDirectory)
+        }
+        var available: [RepositoryExtension] = [], manual: [String] = [], missing: [String] = []
+        var checked = 0
+        for item in installed {
+            guard let owner = item.repository else { manual.append(pluginName(item)); continue }
+            guard catalogErrors[owner] == nil else { continue }
+            guard let release = item.release(in: releases) else { missing.append(pluginName(item)); continue }
+            checked += 1
+            if (Int(release.versionCode) ?? 0) > (Int(item.versionCode) ?? 0) { available.append(release) }
         }
         updates = available
-        catalog = all
-        let untracked = installed.filter { $0.repository == nil }.count
-        message = failures.isEmpty ? (updates.isEmpty ? "已关联仓库的插件暂无更新。" : "发现 \(updates.count) 个插件更新。") : failures.joined(separator: "\n")
-        if untracked > 0 { message = (message ?? "") + "\n\(untracked) 个本地插件尚未关联更新仓库。" }
+        var result = checked > 0 ? ["已检查 \(checked) 个插件，" + (updates.isEmpty ? "暂无更新。" : "发现 \(updates.count) 个更新。")] : []
+        if !manual.isEmpty { result.append(manual.joined(separator: "、") + "需手动导入更新。") }
+        if !missing.isEmpty { result.append(missing.joined(separator: "、") + "在原仓库中未找到。") }
+        for repo in selection {
+            if let error = catalogErrors[repo.id] { result.append(repo.name + "，" + error) }
+        }
+        message = result.isEmpty ? "没有已安装的插件。" : result.joined(separator: "\n")
     }
 
-    private func repositoryEntries(_ repository: ExtensionRepository) async throws -> (URL, [[String: Any]]) {
+    private func repositoryEntries(_ repository: ExtensionRepository) async throws -> [RepositoryExtension] {
         if let url = URL(string: repository.url), url.pathExtension == "pb" {
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SourceError.message("仓库暂时无法访问。") }
-                let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pb")
-                try data.write(to: file); defer { try? FileManager.default.removeItem(at: file) }
-                let parsed = try await SourceEngine.call("readRepositoryIndex", ["path": file.path], as: String.self)
-                let entries = try JSONSerialization.jsonObject(with: Data(parsed.utf8)) as? [[String: Any]] ?? []
-                return (url, entries)
-            } catch { /* Keep the original JSON fallback for legacy repositories. */ }
+                return try await RepositoryTransport.read(url) { data in
+                    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pb")
+                    try data.write(to: file)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    let parsed = try await SourceEngine.call("readRepositoryIndex", ["path": file.path], as: String.self)
+                    return try RepositoryExtension.catalog(Data(parsed.utf8), index: url, repository: repository.id)
+                }
+            } catch {
+                if RepositoryTransport.cancelled(error) { throw error }
+                // Legacy repositories may only provide a JSON catalog.
+            }
         }
         guard let url = URL(string: repository.catalogURL) else { throw SourceError.message("扩展仓库地址无效。") }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SourceError.message("仓库暂时无法访问。") }
-        let parsed = try JSONSerialization.jsonObject(with: data)
-        let entries = (parsed as? [[String: Any]]) ?? (((parsed as? [String: Any])?["extensionList"] as? [String: Any])?["extensions"] as? [[String: Any]]) ?? []
-        guard !entries.isEmpty else { throw SourceError.message("扩展索引中没有可安装的插件。") }
-        return (url, entries)
+        return try await RepositoryTransport.read(url, mirror: repository.mirror(for: url)) { data in
+            try RepositoryExtension.catalog(data, index: url, repository: repository.id)
+        }
     }
 
     func update(_ item: RepositoryExtension) async {
@@ -267,9 +313,17 @@ final class ExtensionStore: ObservableObject {
         defer { busy = false }
         do {
             try await item.installFirstAvailable { download in
-                let (data, response) = try await URLSession.shared.data(from: download.url)
-                guard (response as? HTTPURLResponse)?.statusCode == 200, response.url?.scheme == "https"
-                else { throw SourceError.message("插件下载失败，原有版本保留。") }
+                if item.repository == InstalledExtension.bundledRepository, download.url.isFileURL {
+                    try await install(download.url, catalog: item)
+                    return
+                }
+                let mirror = repositories.first { $0.id == item.repository }?.mirror(for: download.url)
+                let data = try await RepositoryTransport.read(download.url, mirror: mirror, timeout: 45) { bytes in
+                    guard bytes.starts(with: [0x50, 0x4b, 0x03, 0x04]) else {
+                        throw SourceError.message("下载内容不是有效的插件，原有版本保留。")
+                    }
+                    return bytes
+                }
                 let input = root.appendingPathComponent(UUID().uuidString).appendingPathExtension(download.format)
                 defer { try? FileManager.default.removeItem(at: input) }
                 try data.write(to: input, options: .atomic)
