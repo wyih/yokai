@@ -18,6 +18,7 @@ public final class QiyeReaderModule {
         set { reader.onReadingChanged = newValue }
     }
     public func receive(_ url: URL) { reader.receive(url) }
+    public func receiveReadingAnswer(_ url: URL) { reader.receiveReadingAnswer(url) }
     public func active(_ active: Bool) {
         guard reader.isViewLoaded else { return }
         reader.setHostActive(active)

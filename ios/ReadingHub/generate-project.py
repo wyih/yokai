@@ -26,8 +26,8 @@ info['CFBundleDisplayName'] = '书房'
 info['CFBundleName'] = 'ReadingHub'
 info['HubQiyeVersion'] = info['CFBundleShortVersionString']
 info['HubQiyeCommit'] = subprocess.check_output(['git', '-C', str(qiye), 'rev-parse', 'HEAD'], text=True).strip()
-info['CFBundleShortVersionString'] = '0.1.50'
-info['CFBundleVersion'] = '51'
+info['CFBundleShortVersionString'] = '0.1.51'
+info['CFBundleVersion'] = '52'
 info['CFBundleDocumentTypes'] += yokai['CFBundleDocumentTypes']
 info['UIBackgroundModes'] = ['audio','fetch','processing']
 info['BGTaskSchedulerPermittedIdentifiers'] = info.get('BGTaskSchedulerPermittedIdentifiers', []) + ['$(PRODUCT_BUNDLE_IDENTIFIER).yokai.refresh','$(PRODUCT_BUNDLE_IDENTIFIER).yokai.download.*']
@@ -71,6 +71,7 @@ for name,kind in [('Acknowledgements.txt','text'),('ExtensionRepositories.json',
 for name,kind in [('lib','folder'),('Engine.jar','archive.jar'),('compat.jar','archive.jar'),('Extensions','folder'),('Notices','folder')]:
     resources.append(build_file(ios/'build/runtime'/name,kind,'resource'))
 resources.append(build_file(web,'folder','resource'))
+resources.append(build_file(qiye/'ios-app/Shortcuts/书房问 ChatGPT.shortcut','file','resource'))
 java=build_file(ios/'build/runtime/OpenJDK.xcframework','wrapper.xcframework','link')
 zip_pkg=obj('zip-pkg','XCRemoteSwiftPackageReference','repositoryURL = "https://github.com/weichsel/ZIPFoundation.git"; requirement = {kind = upToNextMinorVersion; minimumVersion = 0.9.20; };')
 zip_product=obj('zip-product','XCSwiftPackageProductDependency',f'package = {zip_pkg}; productName = ZIPFoundation;')

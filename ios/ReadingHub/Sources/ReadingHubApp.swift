@@ -26,6 +26,10 @@ final class HubRouter: ObservableObject {
         if next == .qiye { bookModule?.active(true) }
     }
     func open(_ url: URL) {
+        if url.scheme == "readinghub", url.host == "ask-chatgpt" {
+            bookModule?.receiveReadingAnswer(url)
+            return
+        }
         if let module = HubRoute.module(for: url) { show(module); return }
         guard url.isFileURL else { return }
         if let module = HubRoute.fileModule(for: url) { importFile(url, into: module) }
